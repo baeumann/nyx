@@ -1,0 +1,10 @@
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #fafafa; color: #222 }
+nav { background: #222; padding: .6em 1em }
+nav a { color: #fff; margin-right: 1em; text-decoration: none }
+main { max-width: 42em; margin: 1.5em auto; padding: 0 1em }
+footer { max-width: 42em; margin: 2em auto; padding: 0 1em; color: #888; font-size: 14px }
+input, textarea { font: inherit; padding: .3em; width: 100%; box-sizing: border-box; margin: .2em 0 .6em }
+button { font: inherit; padding: .4em 1em }
+.entry { border-left: 3px solid #ccc; padding-left: .8em; margin: 1em 0 }
+.entry small { color: #888 }
+.error { color: #b00 }

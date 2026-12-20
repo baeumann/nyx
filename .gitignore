@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+nyx.db
+nyx.db-*
+.nyx_secret
+*.pem
