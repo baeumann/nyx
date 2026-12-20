@@ -141,6 +141,19 @@ with an equally slow client, treat them as a rough guide and measure your own pa
 * Not tested: Windows (the code avoids POSIX-only parts except `--workers`), very large uploads, thousands of
   simultaneous connections.
 
+## Building
+
+There is nothing to build: `nyx.py` is the program, and nython (one binary, no Python installed) runs it. Put
+`nython` and `nyx.py` plus your site folder on the server and start it, for example from systemd:
+`ExecStart=/usr/local/bin/nython /srv/nyx.py /srv/site --port 8080`.
+
+I did not make a standalone `nyx` binary on purpose: a compiled binary only contains the Python modules it was built
+with, so a page doing `import random` or `import csv` could fail. nython bundles the standard library and installs
+other packages on demand, which is what pages need.
+
+`.github/workflows/test.yml` runs the tests on Linux, macOS and Windows with a normal Python, and again through the
+latest nython release on all three.
+
 ## Tests
 
 ```console
