@@ -1,8 +1,9 @@
 # nyx
 
-A web framework in **one Python file** (`nyx.py`, standard library only), written like PHP: you put `.pyp` files in a
-folder and every file is a URL. A page is HTML with Python in it. It runs with normal Python or with
-[nython](https://github.com/baeumann/fancy_nython), so a server needs one binary and one folder, no Docker, no `pip`.
+A web framework in **one Python file** (`nyx.py`, standard library only). A site is a folder: every `.pyp` file is a
+page, every other file is served as it is. A page is a little Python on top and HTML below, with `{{ }}` for values.
+It runs with normal Python or with [nython](https://github.com/baeumann/fancy_nython), so a server needs one binary and
+one folder, no Docker, no `pip`.
 
 ```console
 $ nython nyx.py --init mysite        # or: python nyx.py --init mysite
@@ -14,85 +15,119 @@ $ nython nyx.py mysite               # http://127.0.0.1:8000
 `www/index.pyp`:
 
 ```html
-<?py name = GET.get("name", "world") ?>
-<h1>Hello <?= name ?></h1>
+---
+name = query.get("name", "world")
+fruits = ["apple", "banana", "cherry"]
+---
+<h1>Hello {{ name }}!</h1>
 
 <ul>
-<?py for i in range(3): ?>
-  <li>item <?= i ?></li>
-<?py end ?>
+{% for f in fruits %}
+  <li>{{ f | upper }}</li>
+{% end %}
 </ul>
 ```
 
-* `<?= expr ?>` prints the value, **HTML-escaped** (so `?name=<script>` is harmless). `None` prints nothing.
-  Use `<?= Raw(html) ?>` for text that already is HTML.
-* `<?py code ?>` runs Python. A block that **ends with a line ending in `:`** stays open until a `<?py end ?>`;
-  `else:`, `elif x:`, `except E:`, `finally:` continue it. A block that is complete in itself needs no `end`:
+* **Between the `---` lines** is plain Python. It runs first, its variables are available below. The block is optional.
+* **`{{ expr }}`** prints a value, **HTML-escaped** (so `?name=<script>` is harmless). `None` prints nothing.
+  `{{ x | safe }}` prints it unescaped.
+* **`{% ... %}`** is Python control flow: `if / elif / else`, `for`, `while`, `with`, `try / except / finally`.
+  Every block is closed with `{% end %}` (`endif`, `endfor`, … work too). `{% set x = 1 %}` assigns,
+  `{% py any_statement %}` runs a statement.
+* **`{# comment #}`**, and **`{% include "_card.pyp", item=row %}`** runs another file in the same scope.
+* A tag alone on its line leaves no blank line in the output.
+* **Filters**: `safe upper lower title trim length tojson default truncate join`, chained with `|`:
+  `{{ text | trim | truncate(80) }}`. Add your own anywhere with `filters["money"] = lambda v: "%.2f €" % v`.
+* Errors name the file and line of the page (in the browser while developing, see `--debug`).
 
-  ```html
-  <?py
-  rows = db.query("SELECT * FROM posts")
-  for r in rows:
-      echo("<li>", e(r["title"]), "</li>")
-  ?>
-  ```
-* The newline right after `?>` is not printed (like PHP), so loops don't leave blank lines.
-* `<?xml ...?>` is plain text, only `<?py` and `<?=` are code. Don't write `?>` inside a Python string.
-* Start a multi-line block on the line after `<?py`.
-* Errors name the template line (in the browser while developing, see `--debug`).
+## Layout
+
+A file `www/_layout.pyp` wraps every page. `{{ content }}` is the page, `{{ title }}` what the page set:
+
+```html
+<!doctype html>
+<title>{{ title or "my site" }}</title>
+<nav><a href="/">Home</a> <a href="/about">About</a></nav>
+{{ content }}
+```
+
+A page sets its title with `title = "About"` in its Python block. `layout = "_wide.pyp"` picks another layout,
+`layout = None` turns it off (for JSON, feeds, fragments). Layouts can nest. Requests made by
+[htmx](https://htmx.org) (`HX-Request`, not boosted) get the page **without** the layout, so partial updates just work.
 
 ## URLs
 
 | file | URL |
 |---|---|
 | `www/index.pyp` | `/` |
-| `www/about.pyp` | `/about` (and `/about.pyp`) |
+| `www/about.pyp` | `/about` |
 | `www/blog/index.pyp` | `/blog` |
-| `www/users.pyp` | `/users` and `/users/42` (`request.path_info == "/42"`) |
-| `www/css/site.css`, any other file | served as it is, with `ETag`/`304` |
-| `www/_header.pyp`, anything starting with `_` or `.` | **private**, only for `include()` |
+| `www/users/[id].pyp` | `/users/42` → `params["id"] == "42"` |
+| `www/shop/[cat]/[item].pyp` | `/shop/shoes/red` → `params["cat"]`, `params["item"]` |
+| `www/docs/[...path].pyp` | `/docs/a/b/c` → `params["path"] == "a/b/c"` |
+| `www/css/site.css`, any other file | served as it is, with `ETag` / `304` |
+| `www/_layout.pyp`, anything starting with `_` or `.` | **private** |
 | `www/_404.pyp`, `_500.pyp`, `_error.pyp` | your error pages (`error_status`, `error_message` are set) |
 
-`.py`, `.db`, `.sqlite`, `.pem`, `.key`, `.env`, `.log` files are never served. Keep your database outside `www/`.
-A `_404.pyp` that calls `status(200)` works as a front controller for your own routing.
+An exact name beats `[x]`, which beats `[...x]`. Pages have clean URLs only: `/about.pyp` is a 404.
+`.py`, `.pyp`, `.db`, `.sqlite`, `.pem`, `.key`, `.env`, `.log` files are never served. Keep your database outside `www/`.
 
 ## What a page can use
 
 | name | |
 |---|---|
-| `request` | `.method .path .path_info .query_string .headers .body .ip .https .host .json()`; `.query`/`.form` hold lists |
-| `GET`, `POST` | dicts: first value of each query/form field |
-| `FILES` | uploaded files from `multipart/form-data`: `FILES["f"].filename .type .data .size .save(path)` |
-| `COOKIES` | dict |
+| `request` | `.method .path .headers .body .ip .https .host .json` (parsed JSON body, 400 if invalid), `.getlist("name")` |
+| `method` | `"GET"`, `"POST"`, … |
+| `query`, `form` | dicts: first value of each query-string / form field |
+| `params` | route parameters from `[id]` file names |
+| `files` | uploads from `multipart/form-data`: `files["f"].filename .type .data .size .save(path)` |
+| `cookies` | dict |
 | `session` | a dict in a **signed cookie** (`session["user"] = 5`); keep it small (~4 KB) |
-| `echo(*parts)` | print text unescaped |
-| `include("_header.pyp")` | run another file **in the same scope** (variables are shared, like PHP) |
-| `redirect(url, 302)` | |
+| `redirect(url, 302)` | go elsewhere |
 | `abort(404, "message")` | stop with an error page |
-| `send(body, content_type)` / `json_out(obj)` | replace the page with this body and stop |
-| `header(name, value)`, `status(code)`, `cookie(name, value, max_age=...)` | `cookie(name, None)` deletes. HttpOnly + SameSite=Lax by default, `Secure` on HTTPS |
-| `csrf_field()` / `csrf_check()` | put `<?= csrf_field() ?>` in a form, call `csrf_check()` on POST (403 otherwise) |
+| `send(body, content_type)`, `send_json(obj)` | replace the page with this body and stop |
+| `header(name, value)`, `status(code)`, `cookie(name, value, max_age=…)` | `cookie(name, None)` deletes. HttpOnly + SameSite=Lax by default, `Secure` on HTTPS |
 | `db` | sqlite: `db.query(sql, *args)` → list of dicts, `db.one(...)`, `db.value(...)`, `db.execute(...)` → last id, `db.script(sql)`, `with db.transaction():` |
 | `e(x)`, `Raw(x)` | escape / mark as HTML |
+| `title`, `layout`, `content` | see Layout |
+| `json`, `time`, `os`, `re` | already imported |
 
 The database file is `nyx.db` in the working directory (`NYX_DB=/path/x.db` to change). Always pass values as `?`
 parameters, never format them into the SQL string.
 
-A guestbook page, complete (see `www/guestbook.pyp`):
+A complete guestbook page (`www/guestbook.pyp` in the repo):
 
 ```html
-<?py
+---
 db.script("CREATE TABLE IF NOT EXISTS gb (id INTEGER PRIMARY KEY, name TEXT, msg TEXT)")
-if request.method == "POST":
-    csrf_check()
-    db.execute("INSERT INTO gb (name, msg) VALUES (?, ?)", POST["name"], POST["msg"])
+if method == "POST":
+    db.execute("INSERT INTO gb (name, msg) VALUES (?, ?)", form["name"], form["msg"])
     redirect("/guestbook")
-?>
-<form method="post"><?= csrf_field() ?> <input name="name"> <input name="msg"> <button>Sign</button></form>
-<?py for r in db.query("SELECT * FROM gb ORDER BY id DESC"): ?>
-  <p><b><?= r["name"] ?></b> <?= r["msg"] ?></p>
-<?py end ?>
+rows = db.query("SELECT * FROM gb ORDER BY id DESC")
+---
+<form method="post"><input name="name"> <input name="msg"> <button>Sign</button></form>
+{% for r in rows %}
+  <p><b>{{ r["name"] }}</b> {{ r["msg"] }}</p>
+{% end %}
 ```
+
+A JSON endpoint is just a page (`www/api/time.pyp`):
+
+```html
+---
+send_json({"time": time.time(), "method": method, "query": query})
+---
+```
+
+## Safe by default
+
+* Everything printed with `{{ }}` is escaped.
+* **Cross-site form posts are blocked automatically.** For `POST/PUT/PATCH/DELETE` the server checks the browser's
+  `Sec-Fetch-Site` / `Origin` headers against the host and answers 403 otherwise. So there are **no CSRF tokens to
+  write**. Requests without those headers (curl, scripts) pass, since they carry no browser cookies of someone else.
+  Use `--allow-cross-origin` if another site is meant to post to you (a public API).
+* Sessions are signed (HMAC), cookies are HttpOnly + SameSite=Lax.
+* Private files (`_*`, `.*`, source and key files) are never served, `..` paths are rejected.
 
 ## Running it
 
@@ -100,7 +135,7 @@ if request.method == "POST":
 $ nython nyx.py [SITE] [--host 0.0.0.0] [--port 8000]
                 [--cert cert.pem --key key.pem]      # HTTPS
                 [--threads N]  [--workers N]
-                [--debug | --no-debug] [--log] [--trust-proxy] [--max-body MB]
+                [--debug | --no-debug] [--log] [--trust-proxy] [--allow-cross-origin] [--max-body MB]
 ```
 
 * **Debug**: errors with the template line are shown in the browser, but only when listening on localhost (the
@@ -118,22 +153,23 @@ The server is plain `asyncio` with keep-alive and pipelining; templates are comp
 recompiled when the file changes); static files are cached in memory (≤ 1 MB each).
 
 Measured on a 2-core sandbox with the load generator running on the same cores (`tests/bench.py`, 32 connections,
-Python 3.13), requests per second:
+Python 3.13, `--threads 0`), requests per second:
 
-| | page with a 10-item loop | static css | 404 |
+| | demo home page (layout + loop + if) | JSON endpoint | static css |
 |---|---|---|---|
-| `--threads 0` | 14,100 | 16,800 | 9,400 |
-| `--threads 8` (default is `min(32, cpus + 4)`) | 4,700 | 6,500 | 2,700 |
+| nyx 2.0 | 9,900 | 14,400 | 16,200 |
 
-Pages run in a thread pool by default so that a slow page (a long query, `time.sleep`) doesn't block everybody.
-Handing each request to a thread costs about two thirds of the speed, so for pages that are quick (templates, small
-sqlite queries) use **`--threads 0`**: pages then run on the event loop. Then put `--workers N` (one process per core,
-Linux/macOS) in front of the blocking risk: other workers keep answering. These numbers are from a tiny machine
-with an equally slow client, treat them as a rough guide and measure your own pages.
+With the default thread pool (`min(32, cpus + 4)` threads) a page costs about two thirds of that speed, but a slow page
+(a long query, `time.sleep`) no longer blocks everybody. For quick pages (templates, small sqlite queries) use
+**`--threads 0`**: pages then run on the event loop. Then put `--workers N` (one process per core, Linux/macOS) in front
+of the blocking risk: other workers keep answering. These numbers are from a tiny machine with an equally slow client,
+treat them as a rough guide and measure your own pages.
 
 ## Limits (read this)
 
 * One Python process serves with one core per worker; this is for small and medium sites, not for a CDN.
+* In `{{ }}` the `|` is the filter operator, so write `{{ (a | b) }}` for a bitwise or. A `}}` inside a string in a
+  tag ends the tag; write `{{ "}" + "}" }}` or build the string in the Python block.
 * The session lives in the cookie, which means it can be read (not changed) by the user. Don't put secrets in it.
 * No streaming responses and no websockets; request bodies are read fully (`--max-body`, default 10 MB).
 * HTTP/1.1 only. No gzip: let Caddy/nginx compress.
@@ -157,9 +193,16 @@ latest nython release on all three.
 ## Tests
 
 ```console
-$ python tests/test_nyx.py                 # template compiler + a real server over HTTP (26 tests)
+$ python tests/test_nyx.py                 # template compiler + a real server over HTTP (25 tests)
 $ NYX_RUN="nython" python tests/test_nyx.py    # the same, through nython
 $ python tests/bench.py http://127.0.0.1:8000/ 5 32
 ```
+
+## Coming from nyx 1.x
+
+2.0 is a breaking change. `<?py ?>` / `<?= ?>` became `{% %}` / `{{ }}`, the Python part moved to the `---` block,
+`GET`/`POST`/`FILES`/`COOKIES` became `query`/`form`/`files`/`cookies`, `json_out` became `send_json`, `echo`,
+`csrf_field` and `csrf_check` are gone (CSRF is automatic), `users.pyp` with `path_info` became `users/[id].pyp`,
+and `_header.pyp` / `_footer.pyp` became one `_layout.pyp`.
 
 MIT licensed.

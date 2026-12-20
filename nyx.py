@@ -1,47 +1,48 @@
 #!/usr/bin/env python3
-"""nyx - a one-file, PHP-style web framework.  Standard library only: runs with python or with nython.
+"""nyx - a one-file web framework.  Standard library only: runs with python or with nython.
 
     nython nyx.py                      # serves ./www on http://127.0.0.1:8000
     nython nyx.py mysite --port 80     # another folder / port
     nython nyx.py --init mysite        # write a small starter site
 
-A site is a folder.  Every file in it is a URL:
+A site is a folder.  Every .pyp file in it is a page, every other file is served as it is:
 
-    www/index.pyp       ->  /
-    www/about.pyp       ->  /about          (also /about.pyp)
-    www/users.pyp       ->  /users and /users/42   (request.path_info == "/42")
-    www/css/site.css    ->  /css/site.css   (static files are served as they are)
-    www/_header.pyp     ->  not reachable; use include("_header.pyp")   (names starting with _ or . are private)
+    www/index.pyp           ->  /
+    www/about.pyp           ->  /about
+    www/users/[id].pyp      ->  /users/42        (params["id"] == "42")
+    www/docs/[...path].pyp  ->  /docs/a/b/c      (params["path"] == "a/b/c")
+    www/css/site.css        ->  /css/site.css
+    www/_layout.pyp         ->  wraps every page (files starting with _ or . are never served)
 
-A .pyp page is HTML with Python in it:
+A page is Python on top (between --- lines) and HTML below:
 
-    <?py name = GET.get("name", "world") ?>
-    <h1>Hello <?= name ?></h1>              <!-- <?= x ?> prints x, HTML-escaped -->
-    <?py for i in range(3): ?>
-      <li><?= i ?></li>
-    <?py end ?>
+    ---
+    name = query.get("name", "world")
+    ---
+    <h1>Hello {{ name }}</h1>
+    {% for i in range(3) %}
+      <li>{{ i }}</li>
+    {% end %}
 
-Code blocks: <?py ... ?>.  Blocks end with `end` (like PHP's endfor): `if x:` ... `else:` ... `end`.
-Inside a page you have: request, GET, POST, FILES, COOKIES, session, response, echo, include, redirect, abort,
-send, json_out, header, status, cookie, e, Raw, csrf_field, csrf_check, db.   See the README.
+`{{ x }}` prints x HTML-escaped; `{{ x | safe }}` prints it as it is.  See the README for everything a page can use.
 """
 import argparse, asyncio, base64, concurrent.futures, hashlib, hmac, http, json, mimetypes, os, re, secrets
-import signal, socket, sqlite3, ssl, sys, textwrap, threading, time, traceback
+import signal, socket, sqlite3, ssl, sys, threading, time, traceback
 from email.utils import formatdate
 from html import escape as _escape
-from urllib.parse import parse_qs, quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 
 # ── output ──────────────────────────────────────────────────────────────────────────────────────────────────────
 class Raw(str):
-    """Text that already is HTML: <?= Raw(x) ?> prints it without escaping."""
+    """Text that already is HTML: {{ Raw(x) }} or {{ x | safe }} prints it without escaping."""
     __slots__ = ()
 
 
 def e(v):
-    """HTML-escape for output (what <?= ?> does).  None prints nothing."""
+    """HTML-escape for output (what {{ }} does).  None prints nothing."""
     c = v.__class__
     if c is str:
         return _escape(v)
@@ -53,38 +54,90 @@ def e(v):
 
 
 class Stop(Exception):
-    """Ends the page right now (redirect, abort, send, json_out raise it)."""
+    """Ends the page right now (redirect and send raise it)."""
+
+
+class HTTPError(Exception):
+    """abort(404, "message") raises this; the site answers with the matching error page."""
+    def __init__(self, status=404, message=None):
+        super().__init__(message or "HTTP %d" % status)
+        self.status, self.message = status, message
 
 
 class TemplateError(Exception):
     pass
 
 
+def _tojson(v):
+    """JSON that is safe inside <script>:  const data = {{ data | tojson }};"""
+    s = json.dumps(v, separators=(",", ":"), default=str)
+    return Raw(s.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+class _Filters(dict):
+    def __missing__(self, name):
+        raise NameError("unknown template filter %r (add one with filters[%r] = function)" % (name, name))
+
+
+FILTERS = _Filters(
+    safe=Raw, upper=lambda v: str(v).upper(), lower=lambda v: str(v).lower(), title=lambda v: str(v).title(),
+    trim=lambda v: str(v).strip(), length=len, tojson=_tojson,
+    default=lambda v, d="": d if v is None or v == "" else v,
+    truncate=lambda v, n=80: v if len(str(v)) <= n else str(v)[:n - 1] + "…",
+    join=lambda v, sep=", ": sep.join(map(str, v)))
+
+
 # ── template compiler:  .pyp text -> python code ────────────────────────────────────────────────────────────────
-_TAG = re.compile(r"<\?(=|py\b)(.*?)\?>", re.S)
-_CONT = {"else", "elif", "except", "finally"}
-_END = re.compile(r"end\w*")
+_TAG = re.compile(r"\{\{(.*?)\}\}|\{%(.*?)%\}|\{#.*?#\}", re.S)
+_FRONT = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.S)
+_OPEN = ("if", "for", "while", "with", "try")
+_CONT = ("elif", "else", "except", "finally")
+_END = ("end", "endif", "endfor", "endwhile", "endwith", "endtry")
 
 
-def _opens(s):
-    if "#" in s and "'" not in s and '"' not in s:
-        s = s.split("#", 1)[0]
-    return s.rstrip().endswith(":")
+def _split_filters(expr):
+    """'a.b | upper | truncate(5)' -> ['a.b', 'upper', 'truncate(5)']  (only a lone | outside brackets and strings)."""
+    parts, cur, depth, quote_, i = [], [], 0, None, 0
+    while i < len(expr):
+        c = expr[i]
+        if quote_:
+            cur.append(c)
+            if c == "\\" and i + 1 < len(expr):
+                cur.append(expr[i + 1])
+                i += 1
+            elif c == quote_:
+                quote_ = None
+        elif c in "'\"":
+            quote_ = c
+            cur.append(c)
+        elif c in "([{":
+            depth += 1
+            cur.append(c)
+        elif c in ")]}":
+            depth -= 1
+            cur.append(c)
+        elif c == "|" and depth == 0 and expr[i + 1:i + 2] not in ("|", "=") and expr[i - 1:i] != "|":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return [p.strip() for p in parts]
 
 
 def compile_template(src, path="<template>"):
-    """-> (code object, line map).  Text becomes _w('...'), <?= x ?> becomes _w(_e(x)), <?py ?> is copied.
-    A line that ends with ':' as the last line of a block opens a block that a later <?py end ?> closes."""
+    """-> (code object, line map).  The part between the --- lines is copied as it is, the rest becomes _w('text')
+    and _w(_e(value)) calls; {% if %} {% for %} ... {% end %} become Python blocks."""
     src = src.replace("\r\n", "\n")
-    out, lmap = [], []
-    state = {"cur": 0, "opened": False}
-    stack = []                                          # indents of the blocks that are open across tags
+    out, lmap, cur, opened = [], [], 0, False
 
-    def put(text, line, indent):
+    def put(text, line):
+        nonlocal opened
         for i, t in enumerate(text.split("\n")):
-            out.append(" " * indent + t)
+            out.append(" " * cur + t)
             lmap.append(line + i)
-        state["opened"] = False
+        opened = False
 
     def fail(msg, line):
         raise TemplateError("%s:%d: %s" % (path, line, msg))
@@ -93,65 +146,64 @@ def compile_template(src, path="<template>"):
         return src.count("\n", 0, pos) + 1
 
     pos = 0
-    for m in _TAG.finditer(src):
-        if m.start() > pos:
-            put("_w(%r)" % src[pos:m.start()], line_of(pos), state["cur"])
-        pos = m.end()
-        kind, body, line = m.group(1), m.group(2), line_of(m.start())
-        if kind == "=":
-            expr = body.strip()
-            if not expr:
-                fail("empty <?= ?>", line)
-            put("_w(_e((%s)))" % expr, line, state["cur"])
-            continue
-        if src[pos:pos + 1] == "\n":                    # like PHP: the newline right after ?> is not output
-            pos += 1
-        raw = body.split("\n")
-        first = raw[0].strip()
-        rest = textwrap.dedent("\n".join(raw[1:]).expandtabs(4)).split("\n") if len(raw) > 1 else []
-        if first and any(r.strip() for r in rest):
-            fail("start a multi-line <?py block on the line after <?py", line)
-        items = [(first, line)] if first else [(r, line + 1 + i) for i, r in enumerate(rest)]
-        lstack, base, real, last_opens = [], None, False, False
-        for ln, no in items:
-            s = ln.strip()
-            if not s or s.startswith("#"):
-                continue
-            ind = len(ln) - len(ln.lstrip())
-            word = re.match(r"\w+", s)
-            word = word.group() if word else ""
-            if not real and ind == 0 and _END.fullmatch(s):
-                if not stack:
-                    fail("'%s' without an open block" % s, no)
-                if state["opened"]:
-                    put("pass", no, state["cur"])
-                state["cur"] = stack.pop()
-                continue
-            if not real and ind == 0 and word in _CONT and stack:
-                if state["opened"]:
-                    put("pass", no, state["cur"])
-                put(s, no, stack[-1])
-                state["cur"] = stack[-1] + 1
-                state["opened"] = _opens(s)
-                continue
-            if base is None:
-                base = state["cur"]
-            real = True
-            while lstack and ind <= lstack[-1]:
-                lstack.pop()
-            put(ln, no, base)
-            last_opens = _opens(s)
-            if last_opens:
-                lstack.append(ind)
-        if real and last_opens:                         # the block ended on an opener: it stays open until `end`
-            for ind in lstack:
-                stack.append(base + ind)
-            state["cur"] = stack[-1] + 1
-            state["opened"] = True
+    front = _FRONT.match(src)
+    if front:                                           # Python section: its lines keep their numbers
+        out = [""] + front.group(1).split("\n")
+        lmap = list(range(1, len(out) + 1))
+        pos = front.end()
+    for m in _TAG.finditer(src, pos):
+        start, end, line = m.start(), m.end(), line_of(m.start())
+        block = m.group(2) is not None or m.group(0).startswith("{#")
+        line_start = src.rfind("\n", 0, start) + 1
+        if block and line_start >= pos and not src[line_start:start].strip() and src[end:end + 1] in ("\n", ""):
+            text, nxt = src[pos:line_start], end + 1       # a tag alone on its line leaves no blank line
+        else:
+            text, nxt = src[pos:start], end
+        if text:
+            put("_w(%r)" % text, line_of(pos))
+        pos = nxt
+        if m.group(1) is not None:                      # {{ value | filter }}
+            parts = _split_filters(m.group(1))
+            if not parts[0]:
+                fail("empty {{ }}", line)
+            code = "(%s)" % parts[0]
+            for f in parts[1:]:
+                fm = re.fullmatch(r"(\w+)\s*(?:\((.*)\))?", f, re.S)
+                if not fm:
+                    fail("can't read filter %r" % f, line)
+                code = "_f[%r](%s%s)" % (fm.group(1), code, ", " + fm.group(2) if fm.group(2) and fm.group(2).strip() else "")
+            put("_w(_e(%s))" % code, line)
+        elif m.group(2) is not None:                    # {% statement %}
+            s = m.group(2).strip()
+            word = s.split(None, 1)[0] if s else ""
+            rest = s[len(word):].strip()
+            if word in _OPEN:
+                put(s.rstrip(":").rstrip() + ":", line)
+                cur, opened = cur + 1, True
+            elif word in _CONT:
+                if cur == 0:
+                    fail("{%% %s %%} without an open block" % word, line)
+                if opened:
+                    put("pass", line)
+                cur -= 1
+                put(s.rstrip(":").rstrip() + ":", line)
+                cur, opened = cur + 1, True
+            elif word in _END:
+                if cur == 0:
+                    fail("{%% %s %%} without an open block" % word, line)
+                if opened:
+                    put("pass", line)
+                cur, opened = cur - 1, False
+            elif word == "set" or word == "py":
+                put(rest, line)
+            elif word == "include":
+                put("include(%s)" % rest, line)
+            else:
+                fail("unknown tag {%% %s %%}" % (word or s), line)
     if pos < len(src):
-        put("_w(%r)" % src[pos:], line_of(pos), state["cur"])
-    if stack:
-        fail("missing <?py end ?> (a block is still open at the end of the file)", src.count("\n") + 1)
+        put("_w(%r)" % src[pos:], line_of(pos))
+    if cur:
+        fail("missing {% end %}: a block is still open at the end of the file", src.count("\n") + 1)
     if not out:
         out, lmap = ["pass"], [1]
     try:
@@ -194,34 +246,43 @@ def _multipart(body, ctype):
 
 
 class Request:
-    __slots__ = ("method", "target", "path", "query_string", "headers", "body", "ip", "https", "path_info",
-                 "query", "form", "GET", "POST", "FILES", "COOKIES", "host", "_json")
+    """.method .path .query .form .files .params .cookies .headers .body .json .ip .https .host  (+ .getlist(name))"""
+    __slots__ = ("method", "target", "path", "query_string", "headers", "body", "ip", "https", "params", "host",
+                 "query", "form", "files", "cookies", "_q", "_f", "_json")
 
     def __init__(self, method, target, headers, body, ip, https):
         self.method, self.target, self.headers, self.body, self.ip, self.https = method, target, headers, body, ip, https
         path, _, self.query_string = target.partition("?")
-        self.path, self.path_info, self._json = unquote(path), "", None
+        self.path, self.params, self._json = unquote(path), {}, None
         self.host = headers.get("host", "")
-        self.query = parse_qs(self.query_string, keep_blank_values=True)
-        self.form, self.FILES = {}, {}
+        self._q = parse_qs(self.query_string, keep_blank_values=True)
+        self._f, self.files = {}, {}
         ctype = headers.get("content-type", "")
         if body and method in ("POST", "PUT", "PATCH", "DELETE"):
             if ctype.startswith("application/x-www-form-urlencoded"):
-                self.form = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+                self._f = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
             elif ctype.startswith("multipart/form-data"):
-                self.form, self.FILES = _multipart(body, ctype)
-        self.GET = {k: v[0] for k, v in self.query.items()}         # first value of each name
-        self.POST = {k: v[0] for k, v in self.form.items()}
-        self.COOKIES = {}
+                self._f, self.files = _multipart(body, ctype)
+        self.query = {k: v[0] for k, v in self._q.items()}          # first value of each field
+        self.form = {k: v[0] for k, v in self._f.items()}
+        self.cookies = {}
         for item in headers.get("cookie", "").split(";"):
             k, _, v = item.strip().partition("=")
             if k:
-                self.COOKIES[k] = unquote(v)
+                self.cookies[k] = unquote(v)
 
+    def getlist(self, name):
+        """All values of a field that appears several times (checkboxes, <select multiple>)."""
+        return self._f.get(name) or self._q.get(name) or []
+
+    @property
     def json(self):
-        """The body parsed as JSON (None if empty)."""
+        """The body parsed as JSON (None if there is none).  Bad JSON answers 400."""
         if self._json is None and self.body:
-            self._json = json.loads(self.body.decode("utf-8"))
+            try:
+                self._json = json.loads(self.body.decode("utf-8"))
+            except ValueError:
+                raise HTTPError(400, "Invalid JSON") from None
         return self._json
 
 
@@ -234,7 +295,6 @@ class Session(dict):
     """A dict kept in a signed cookie (no server-side storage).  Keep it small: browsers allow ~4 KB."""
     def __init__(self, site, cookie):
         super().__init__()
-        self._site, self._had = site, bool(cookie)
         self._orig = "{}"
         if cookie:
             data = site.unsign(cookie)
@@ -303,25 +363,21 @@ class Ctx:
     def __init__(self, site, req):
         self.site, self.req, self.res = site, req, Response()
         self.out = []
-        self.session = Session(site, req.COOKIES.get(site.cookie_name))
+        self.session = Session(site, req.cookies.get(site.cookie_name))
         self.ns = None
 
     def namespace(self):
         r = self.req
         ns = self.ns = dict(self.site.base_ns)
-        ns.update(request=r, GET=r.GET, POST=r.POST, FILES=r.FILES, COOKIES=r.COOKIES, session=self.session,
-                  response=self.res, _w=self.out.append, echo=self.echo, include=self.include, redirect=self.redirect,
-                  abort=self.abort, send=self.send, json_out=self.json_out, header=self.header, status=self.status,
-                  cookie=self.cookie, csrf_field=self.csrf_field, csrf_check=self.csrf_check)
+        ns.update(request=r, method=r.method, query=r.query, form=r.form, files=r.files, params=r.params,
+                  cookies=r.cookies, session=self.session, response=self.res, _w=self.out.append,
+                  include=self.include, redirect=self.redirect, abort=self.abort, send=self.send,
+                  send_json=self.send_json, header=self.header, status=self.status, cookie=self.cookie,
+                  layout="_layout.pyp" if self.site.has_layout() else None)
         return ns
 
-    def echo(self, *parts):
-        """Print text as it is (not escaped).  Use e(x) for untrusted values."""
-        for p in parts:
-            self.out.append(p if p.__class__ is str else str(p))
-
     def include(self, name, **variables):
-        """Run another file in this page's scope (like PHP include)."""
+        """Run another file in this page's scope (variables are shared)."""
         self.ns.update(variables)
         exec(self.site.load(self.site.inside(name)), self.ns)
 
@@ -352,11 +408,8 @@ class Ctx:
         raise Stop
 
     def abort(self, code=404, message=None):
-        self.status(code)
-        self.res.body = None
-        self.ns["error_message"] = message
-        self.out.clear()
-        raise Stop
+        """Stop with an error page (your _404.pyp / _error.pyp)."""
+        raise HTTPError(code, message)
 
     def send(self, body, content_type=None, code=None):
         """Replace the page with exactly this body (str or bytes) and stop."""
@@ -367,28 +420,12 @@ class Ctx:
             self.status(code)
         raise Stop
 
-    def json_out(self, data, code=None):
+    def send_json(self, data, code=None):
         self.send(json.dumps(data, separators=(",", ":"), default=str), "application/json", code)
-
-    def csrf_token(self):
-        t = self.session.get("_csrf")
-        if not t:
-            t = self.session["_csrf"] = secrets.token_urlsafe(16)
-        return t
-
-    def csrf_field(self):
-        """<input type=hidden> with the session's CSRF token: put it in every POST form."""
-        return Raw('<input type="hidden" name="_csrf" value="%s">' % self.csrf_token())
-
-    def csrf_check(self):
-        """Stop with 403 unless the form carried the right token."""
-        sent = self.req.POST.get("_csrf") or self.req.headers.get("x-csrf-token", "")
-        if not hmac.compare_digest(str(sent), str(self.session.get("_csrf", "\0"))):
-            self.abort(403, "Invalid or missing CSRF token")
 
 
 # ── the site: files, routing, running pages ─────────────────────────────────────────────────────────────────────
-_DENY = {".py", ".pyc", ".db", ".sqlite", ".sqlite3", ".key", ".pem", ".env", ".log"}
+_DENY = {".py", ".pyc", ".pyp", ".db", ".sqlite", ".sqlite3", ".key", ".pem", ".env", ".log"}
 _TEXTY = ("text/", "application/javascript", "application/json", "image/svg+xml", "application/xml")
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -398,16 +435,21 @@ mimetypes.add_type("application/wasm", ".wasm")
 
 
 class Site:
-    def __init__(self, root, debug=False, trust_proxy=False, max_body=10 * 1024 * 1024, log=False):
+    def __init__(self, root, debug=False, trust_proxy=False, max_body=10 * 1024 * 1024, log=False, cross_origin=False):
         self.root = os.path.realpath(root)
         self.debug, self.trust_proxy, self.max_body, self.log = debug, trust_proxy, max_body, log
+        self.cross_origin = cross_origin
         self.cookie_name = "nyx_session"
         self.cache = {}                                 # path -> (stamp, code, line map)
         self.files = {}                                 # path -> (stamp, headers, body)  small static files
         self.secret = self._secret()
         self.db = DB(os.environ.get("NYX_DB", "nyx.db"))
-        self.base_ns = {"e": e, "_e": e, "Raw": Raw, "db": self.db, "site": self, "Stop": Stop, "json": json,
-                        "time": time, "os": os, "re": re}
+        self.filters = FILTERS
+        self.base_ns = {"e": e, "_e": e, "_f": FILTERS, "filters": FILTERS, "Raw": Raw, "db": self.db, "site": self,
+                        "json": json, "time": time, "os": os, "re": re, "title": "", "content": ""}
+
+    def has_layout(self):
+        return os.path.isfile(os.path.join(self.root, "_layout.pyp"))
 
     @staticmethod
     def _secret():
@@ -461,24 +503,55 @@ class Site:
         return code
 
     def resolve(self, urlpath):
-        """-> ("page"|"file", filesystem path, path_info) or None."""
+        """-> ("page"|"file", filesystem path, params) or None."""
         parts = [p for p in urlpath.split("/") if p]
         for p in parts:
             if p[0] in "._" or "\\" in p or "\0" in p or ":" in p:
                 return None
-        n, isfile, isdir, join = len(parts), os.path.isfile, os.path.isdir, os.path.join
-        for cut in range(n, 0 if n else -1, -1):
-            rel = join(self.root, *parts[:cut])
-            info = "/" + "/".join(parts[cut:]) if cut < n else ""
-            if cut == n and isfile(rel):
-                return ("page" if rel.endswith(".pyp") else "file"), rel, ""
-            if cut and isfile(rel + ".pyp"):
-                return "page", rel + ".pyp", info
-            if isdir(rel):
-                if isfile(join(rel, "index.pyp")):
-                    return "page", join(rel, "index.pyp"), info
-                if cut == n and isfile(join(rel, "index.html")):
-                    return "file", join(rel, "index.html"), ""
+        return self._walk(self.root, parts, {})
+
+    def _walk(self, d, parts, params):
+        join, isfile, isdir = os.path.join, os.path.isfile, os.path.isdir
+        if not parts:
+            if isfile(join(d, "index.pyp")):
+                return "page", join(d, "index.pyp"), params
+            if isfile(join(d, "index.html")):
+                return "file", join(d, "index.html"), params
+            return None
+        seg, rest = parts[0], parts[1:]
+        p = join(d, seg)                                # 1. a file or folder with exactly this name
+        if rest:
+            if isdir(p):
+                found = self._walk(p, rest, params)
+                if found:
+                    return found
+        else:
+            if isfile(p + ".pyp"):
+                return "page", p + ".pyp", params
+            if isfile(p) and not p.endswith(".pyp"):
+                return "file", p, params
+            if isdir(p):
+                found = self._walk(p, [], params)
+                if found:
+                    return found
+        try:
+            names = sorted(n for n in os.listdir(d) if n.startswith("["))
+        except OSError:
+            return None
+        for n in sorted(names, key=lambda n: n.startswith("[...")):     # 2. [id], then 3. [...rest]
+            stem = n[:-4] if n.endswith(".pyp") else n
+            if not stem.endswith("]"):
+                continue
+            key = stem[1:-1]
+            if key.startswith("..."):
+                if n.endswith(".pyp") and isfile(join(d, n)):
+                    return "page", join(d, n), dict(params, **{key[3:]: "/".join(parts)})
+            elif n.endswith(".pyp") and not rest and isfile(join(d, n)):
+                return "page", join(d, n), dict(params, **{key: seg})
+            elif not n.endswith(".pyp") and isdir(join(d, n)):
+                found = self._walk(join(d, n), rest, dict(params, **{key: seg}))
+                if found:
+                    return found
         return None
 
     # static files ------------------------------------------------------------------------------------------------
@@ -509,10 +582,10 @@ class Site:
         return 200, hit[1], hit[2]
 
     # pages -------------------------------------------------------------------------------------------------------
-    def run_page(self, req, path, info="", status=None, message=None, _depth=0):
+    def run_page(self, req, path, params=None, status=None, message=None, _depth=0):
         """Run one .pyp file for a request -> (status, headers, body bytes)."""
         ctx = Ctx(self, req)
-        req.path_info = info
+        req.params = params or {}
         if status:
             ctx.res.status = status
         ns = ctx.namespace()
@@ -520,13 +593,28 @@ class Site:
         try:
             try:
                 exec(self.load(path), ns)
+                self._wrap(ctx, ns)
             except Stop:
                 pass
-            if ctx.res.status >= 400 and ctx.res.body is None and not "".join(ctx.out).strip() and _depth == 0:
-                return self.error_page(req, ctx.res.status, ns.get("error_message"), ctx)
+        except HTTPError as ex:
+            if _depth:
+                return ex.status, {"content-type": "text/plain"}, str(ex).encode()
+            return self.error_page(req, ex.status, ex.message, ctx)
         except Exception as ex:
             return self._crash(req, ctx, ex, _depth)
         return self._finish(ctx)
+
+    def _wrap(self, ctx, ns):
+        """Put the page into its layout(s): the page sets `layout = "_other.pyp"` or `layout = None`."""
+        h = ctx.req.headers
+        for _ in range(4):
+            layout = ns.get("layout")
+            if not layout or (h.get("hx-request") and not h.get("hx-boosted")):    # htmx fragments get no layout
+                return
+            content = Raw("".join(ctx.out))
+            ctx.out.clear()
+            ns["content"], ns["layout"] = content, None
+            exec(self.load(self.inside(layout)), ns)
 
     def _finish(self, ctx):
         s = ctx.session
@@ -551,7 +639,7 @@ class Site:
             path = os.path.join(self.root, name)
             if os.path.isfile(path):
                 try:
-                    return self.run_page(req, path, "", status, message, _depth=1)
+                    return self.run_page(req, path, None, status, message, _depth=1)
                 except Exception:
                     break
         phrase = http.HTTPStatus(status).phrase if status in http.HTTPStatus._value2member_map_ else "Error"
@@ -573,7 +661,8 @@ class Site:
                 n = hit[2][fr.lineno - 1] if 0 < fr.lineno <= len(hit[2]) else fr.lineno
                 lines.append('  page "%s", line %d, in %s' % (os.path.relpath(fr.filename, self.root), n, fr.name))
                 try:
-                    src = open(fr.filename, encoding="utf-8").read().replace("\r\n", "\n").split("\n")
+                    with open(fr.filename, encoding="utf-8") as f:
+                        src = f.read().replace("\r\n", "\n").split("\n")
                     for i in range(max(0, n - 3), min(len(src), n + 2)):
                         lines.append("    %s %4d | %s" % (">" if i + 1 == n else " ", i + 1, src[i]))
                 except OSError:
@@ -584,17 +673,28 @@ class Site:
                    _escape(msg), _escape("\n".join(lines)))
         return 500, {"content-type": "text/html; charset=utf-8"}, body.encode()
 
+    def cross_site(self, req):
+        """True for a browser form/fetch from another site (CSRF).  Browsers say so in Sec-Fetch-Site / Origin."""
+        h = req.headers
+        site_ = h.get("sec-fetch-site")
+        if site_:
+            return site_ not in ("same-origin", "none")
+        origin = h.get("origin")
+        return bool(origin) and urlsplit(origin).netloc.lower() != h.get("host", "").lower()
+
     def handle(self, req):
         """Everything for one request, in a worker thread -> (status, headers, body)."""
+        if req.method in ("POST", "PUT", "PATCH", "DELETE") and not self.cross_origin and self.cross_site(req):
+            return self.error_page(req, 403, "Cross-site request blocked")
         found = self.resolve(req.path)
         if found:
-            kind, path, info = found
+            kind, path, params = found
             if kind == "file":
                 r = self.static(req, path)
                 if r:
                     return r
             else:
-                return self.run_page(req, path, info)
+                return self.run_page(req, path, params)
         return self.error_page(req, 404)
 
 
@@ -743,14 +843,14 @@ def _listen(host, port):
 
 
 _STARTER = {
-    "_header.pyp": '<!doctype html>\n<html><head><meta charset="utf-8"><title><?= title ?></title>\n'
-                   '<link rel="stylesheet" href="/style.css"></head>\n<body>\n<nav><a href="/">Home</a> <a href="/about">About</a></nav>\n',
-    "_footer.pyp": "<footer>nyx <?= time.strftime('%H:%M:%S') ?></footer>\n</body></html>\n",
-    "index.pyp": '<?py\ntitle = "Hello"\ninclude("_header.pyp")\n?>\n<h1>Hello <?= GET.get("name", "world") ?>!</h1>\n'
-                 '<ul>\n<?py for i in range(1, 4): ?>\n  <li>item <?= i ?></li>\n<?py end ?>\n</ul>\n'
-                 '<?py include("_footer.pyp") ?>',
-    "about.pyp": '<?py title = "About"; include("_header.pyp") ?>\n<p>Edit www/about.pyp and reload.</p>\n<?py include("_footer.pyp") ?>',
-    "style.css": "body{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:2em auto;padding:0 1em}nav a{margin-right:1em}\n",
+    "_layout.pyp": '<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+                   '  <title>{{ title or "My site" }}</title>\n  <link rel="stylesheet" href="/style.css">\n</head>\n<body>\n'
+                   '<nav><a href="/">Home</a> <a href="/about">About</a></nav>\n<main>\n{{ content }}\n</main>\n</body>\n</html>\n',
+    "index.pyp": '---\ntitle = "Home"\nname = query.get("name", "world")\n---\n<h1>Hello {{ name }}!</h1>\n'
+                 '<ul>\n{% for i in range(1, 4) %}\n  <li>item {{ i }}</li>\n{% end %}\n</ul>\n',
+    "about.pyp": '---\ntitle = "About"\n---\n<h1>About</h1>\n<p>Edit www/about.pyp and reload the page.</p>\n',
+    "style.css": "body{font:16px/1.5 system-ui,sans-serif;margin:0}nav{background:#222;padding:.6em 1em}nav a{color:#fff;margin-right:1em;"
+                 "text-decoration:none}main{max-width:40em;margin:1.5em auto;padding:0 1em}\n",
 }
 
 
@@ -767,6 +867,7 @@ def main(argv=None):
                     help="show errors in the browser (default: only when listening on localhost)")
     ap.add_argument("--log", action="store_true", help="print one line per request")
     ap.add_argument("--trust-proxy", action="store_true", help="believe X-Forwarded-For/-Proto (behind nginx/Caddy)")
+    ap.add_argument("--allow-cross-origin", action="store_true", help="do not block POSTs that come from other sites")
     ap.add_argument("--max-body", type=int, default=10, help="largest request body in MB")
     ap.add_argument("--init", action="store_true", help="create SITE with a small starter site and exit")
     ap.add_argument("--version", action="version", version="nyx " + __version__)
@@ -784,7 +885,8 @@ def main(argv=None):
         sys.stderr.write("no site folder %r (create it with: nyx.py --init %s)\n" % (a.site, a.site))
         return 2
     debug = a.debug if a.debug is not None else a.host in ("127.0.0.1", "localhost", "::1")
-    site = Site(a.site, debug=debug, trust_proxy=a.trust_proxy, max_body=a.max_body * 1024 * 1024, log=a.log)
+    site = Site(a.site, debug=debug, trust_proxy=a.trust_proxy, max_body=a.max_body * 1024 * 1024, log=a.log,
+                cross_origin=a.allow_cross_origin)
     ctx = None
     if a.cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

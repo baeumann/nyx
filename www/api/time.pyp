@@ -1,1 +1,3 @@
-<?py json_out({"time": time.time(), "method": request.method, "query": request.GET}) ?>
+---
+send_json({"time": time.time(), "method": method, "query": query})
+---

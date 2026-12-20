@@ -12,7 +12,7 @@ import nyx
 def render(src, **ns):
     code, _ = nyx.compile_template(src, "t.pyp")
     out = []
-    g = {"_w": out.append, "_e": nyx.e}
+    g = {"_w": out.append, "_e": nyx.e, "_f": nyx.FILTERS}
     g.update(ns)
     exec(code, g)
     return "".join(out)
@@ -20,50 +20,44 @@ def render(src, **ns):
 
 class Compiler(unittest.TestCase):
     def test_text_and_expressions(self):
-        self.assertEqual(render("a<?= 1 + 1 ?>b"), "a2b")
+        self.assertEqual(render("a{{ 1 + 1 }}b"), "a2b")
 
-    def test_escaping(self):
-        self.assertEqual(render("<?= x ?>", x="<b>&\"'"), "&lt;b&gt;&amp;&quot;&#x27;")
-        self.assertEqual(render("<?= nyx.Raw(x) ?>", x="<b>", nyx=nyx), "<b>")
-        self.assertEqual(render("[<?= None ?>]"), "[]")
+    def test_escaping_and_filters(self):
+        self.assertEqual(render("{{ x }}", x="<b>&\"'"), "&lt;b&gt;&amp;&quot;&#x27;")
+        self.assertEqual(render("{{ x | safe }}", x="<b>"), "<b>")
+        self.assertEqual(render("[{{ None }}]"), "[]")
+        self.assertEqual(render("{{ n | upper | truncate(3) }}", n="hello"), "HE\u2026")
+        self.assertEqual(render("{{ a | default('z') }}{{ b | default('z') }}", a=1, b=None), "1z")
+        self.assertEqual(render("{{ 1 or 2 }}{{ 3 | tojson }}"), "13")
+        self.assertIn("\\u003c", render("{{ x | tojson }}", x="</script>"))
 
-    def test_if_else(self):
-        src = "<?py if x: ?>YES<?py else: ?>NO<?py end ?>!"
-        self.assertEqual(render(src, x=1), "YES!")
-        self.assertEqual(render(src, x=0), "NO!")
-
-    def test_elif(self):
-        src = "<?py if x == 1: ?>one<?py elif x == 2: ?>two<?py else: ?>many<?py end ?>"
+    def test_if_elif_else(self):
+        src = "{% if x == 1 %}one{% elif x == 2 %}two{% else %}many{% end %}"
         self.assertEqual([render(src, x=i) for i in (1, 2, 3)], ["one", "two", "many"])
 
-    def test_loops_and_nesting(self):
-        src = "<?py for i in range(2): ?>\n<?py for j in range(2): ?>\n<?= i ?><?= j ?> \n<?py end ?>\n<?py end ?>\n"
-        self.assertEqual(render(src), "00 \n01 \n10 \n11 \n")
+    def test_loops_nesting_and_end_names(self):
+        src = "{% for i in range(2) %}{% for j in range(2) %}{{ i }}{{ j }} {% endfor %}{% endfor %}"
+        self.assertEqual(render(src), "00 01 10 11 ")
 
-    def test_self_contained_block(self):
-        self.assertEqual(render("<?py\nfor i in range(3):\n    _w(str(i))\n?>done"), "012done")
+    def test_tags_alone_on_a_line_leave_no_blank_line(self):
+        src = "<ul>\n{% for i in range(2) %}\n  <li>{{ i }}</li>\n{% end %}\n</ul>\n"
+        self.assertEqual(render(src), "<ul>\n  <li>0</li>\n  <li>1</li>\n</ul>\n")
 
-    def test_block_open_inside_block(self):
-        src = "<?py\nfor i in range(2):\n    if i:\n?>X<?py end ?>-<?py end ?>"
-        self.assertEqual(render(src), "-X-")
+    def test_python_section(self):
+        self.assertEqual(render("---\nx = 5\nfor i in range(3):\n    x += i\n---\nx={{ x }}"), "x=8")
 
-    def test_try(self):
-        self.assertEqual(render("<?py try: ?>a<?= 1 / 0 ?><?py except ZeroDivisionError: ?>zero<?py end ?>"), "azero")
-
-    def test_newline_after_code_tag_is_swallowed(self):
-        self.assertEqual(render("<?py x = 1 ?>\nA\n"), "A\n")
+    def test_set_comment_try_empty_block(self):
+        self.assertEqual(render("{# note #}{% set y = 2 %}{{ y }}"), "2")
+        self.assertEqual(render("{% try %}{{ 1 / 0 }}{% except ZeroDivisionError %}zero{% end %}"), "zero")
+        self.assertEqual(render("{% for i in range(1) %}{% end %}ok"), "ok")
 
     def test_errors_name_the_line(self):
-        for src, word in (("a\n<?py if 1: ?>x", "end"), ("<?py end ?>", "without"), ("x\n\n<?py x = ?>", "invalid")):
+        for src, word, line in (("a\n{% if 1 %}x", "end", 2), ("{% end %}", "without", 1), ("{% foo %}", "unknown", 1),
+                                ("x\n\n{% set x = %}", "invalid", 3), ("---\nx = (\n---\nhi", "never closed", 2)):
             with self.assertRaises(nyx.TemplateError) as cm:
                 render(src)
             self.assertIn(word, str(cm.exception))
-        with self.assertRaises(nyx.TemplateError) as cm:
-            render("x\n\n<?py x = ?>")
-        self.assertIn(":3:", str(cm.exception))
-
-    def test_xml_declaration_is_text(self):
-        self.assertEqual(render('<?xml version="1.0"?><a/>'), '<?xml version="1.0"?><a/>')
+            self.assertIn(":%d:" % line, str(cm.exception))
 
 
 def free_port():
@@ -82,18 +76,22 @@ class Server(unittest.TestCase):
             os.makedirs(os.path.dirname(os.path.join(cls.www, name)), exist_ok=True)
             with open(os.path.join(cls.www, name), "w") as f:
                 f.write(text)
-        w("hello.pyp", '<?py name = GET.get("n", "x") ?>Hello <?= name ?>')
-        w("post.pyp", "<?= request.method ?>:<?= POST.get('a') ?>:<?= len(FILES) ?>")
-        w("boom.pyp", "<?py 1 / 0 ?>")
-        w("old.pyp", '<?py redirect("/hello?n=moved", 301) ?>')
-        w("cookie.pyp", '<?py cookie("c", "v w"); header("X-Test", "1") ?>ok')
-        w("echo.pyp", "<?py echo('<b>raw</b>', 5) ?>")
+        w("hello.pyp", '---\nlayout = None\nname = query.get("n", "x")\n---\nHello {{ name }}')
+        w("post.pyp", "{{ method }}:{{ form.get('a') }}:{{ len(files) }}")
+        w("boom.pyp", "---\n1 / 0\n---\n")
+        w("old.pyp", '---\nredirect("/hello?n=moved", 301)\n---\n')
+        w("cookie.pyp", '---\ncookie("c", "v w")\nheader("X-Test", "1")\n---\nok')
         w("_private.pyp", "secret")
         w("notes.db", "secret")
         w("stat.txt", "static text")
         w("dir/index.pyp", "dir index")
-        w("pi/index.pyp", "pi:<?= request.path_info ?>")
-        w("data.pyp", "<?py data = request.json(); json_out({'got': data}) ?>")
+        w("shop/[cat]/[item].pyp", "item {{ params['cat'] }}/{{ params['item'] }}")
+        w("shop/[cat]/index.pyp", "cat {{ params['cat'] }}")
+        w("docs/[...path].pyp", "docs {{ params['path'] }}")
+        w("data.pyp", "---\nsend_json({'got': request.json})\n---\n")
+        w("plain.pyp", "---\nlayout = None\n---\nno layout")
+        w("titled.pyp", '---\ntitle = "My title"\n---\nbody')
+        w("hx.pyp", "fragment")
         cls.port = free_port()
         run = os.environ.get("NYX_RUN", sys.executable).split()
         cls.proc = subprocess.Popen(run + [os.path.join(ROOT, "nyx.py"), cls.www, "--port", str(cls.port), "--threads",
@@ -125,28 +123,41 @@ class Server(unittest.TestCase):
 
     def test_page_and_query(self):
         r, d = self.req("GET", "/hello?n=%3Cb%3E")
-        self.assertEqual((r.status, d), (200, b"Hello &lt;b&gt;"))
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"Hello &lt;b&gt;", d)
         self.assertTrue(r.getheader("Content-Type").startswith("text/html"))
+
+    def test_layout_wraps_pages_and_can_be_switched_off(self):
+        _, d = self.req("GET", "/titled")
+        self.assertIn(b"<title>My title</title>", d)
+        self.assertIn(b"body", d)
+        self.assertEqual(self.req("GET", "/plain")[1], b"no layout")
+        _, d = self.req("GET", "/hx", headers={"HX-Request": "true"})
+        self.assertEqual(d, b"fragment")                                  # htmx fragments get no layout
+        self.assertIn(b"<html", self.req("GET", "/hx")[1])
 
     def test_index_and_clean_urls(self):
         self.assertEqual(self.req("GET", "/")[0].status, 200)
-        self.assertEqual(self.req("GET", "/hello.pyp?n=a")[1], b"Hello a")
-        self.assertEqual(self.req("GET", "/dir")[1], b"dir index")
-        self.assertEqual(self.req("GET", "/dir/")[1], b"dir index")
+        self.assertIn(b"Hello a", self.req("GET", "/hello?n=a")[1])
+        self.assertIn(b"dir index", self.req("GET", "/dir")[1])
+        self.assertIn(b"dir index", self.req("GET", "/dir/")[1])
+        self.assertEqual(self.req("GET", "/hello.pyp")[0].status, 404)    # one URL per page
 
-    def test_path_info(self):
-        self.assertEqual(self.req("GET", "/pi/a/b")[1], b"pi:/a/b")
-        self.assertIn(b"/users/", self.req("GET", "/users/42")[1])
+    def test_route_parameters(self):
+        self.assertIn(b"item a/b", self.req("GET", "/shop/a/b")[1])
+        self.assertIn(b"cat a", self.req("GET", "/shop/a")[1])
+        self.assertIn(b"docs x/y/z", self.req("GET", "/docs/x/y/z")[1])
+        self.assertIn(b"User 42", self.req("GET", "/users/42")[1])
+        self.assertEqual(self.req("GET", "/users/abc")[0].status, 404)
 
     def test_404_uses_error_page(self):
         r, d = self.req("GET", "/nope")
         self.assertEqual(r.status, 404)
-        self.assertIn(b"not found", d)
-        self.assertEqual(self.req("GET", "/users/abc")[0].status, 404)
+        self.assertIn(b"nothing at this address", d)
 
     def test_private_and_blocked_files(self):
-        for p in ("/_private.pyp", "/_header.pyp", "/notes.db", "/.nyx_secret", "/%2e%2e/nyx.py", "/../nyx.py",
-                  "/..%2f..%2fetc/passwd", "/%00", "/css/..%5c..%5cnyx.py"):
+        for p in ("/_private.pyp", "/_layout.pyp", "/notes.db", "/.nyx_secret", "/%2e%2e/nyx.py", "/../nyx.py",
+                  "/..%2f..%2fetc/passwd", "/%00", "/css/..%5c..%5cnyx.py", "/boom.pyp"):
             self.assertIn(self.req("GET", p)[0].status, (400, 404), p)
 
     def test_static_file_and_304(self):
@@ -159,25 +170,35 @@ class Server(unittest.TestCase):
 
     def test_post_forms(self):
         r, d = self.req("POST", "/post", body="a=1%202&b=3", headers={"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(d, b"POST:1 2:0")
+        self.assertIn(b"POST:1 2:0", d)
         b = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--XX\r\nContent-Disposition: form-data; " \
             "name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nDATA\r\n--XX--\r\n"
         r, d = self.req("POST", "/post", body=b, headers={"Content-Type": "multipart/form-data; boundary=XX"})
-        self.assertEqual(d, b"POST:hi:1")
+        self.assertIn(b"POST:hi:1", d)
 
     def test_json_in_and_out(self):
         r, d = self.req("POST", "/data", body=json.dumps({"x": [1, 2]}), headers={"Content-Type": "application/json"})
         self.assertEqual(json.loads(d), {"got": {"x": [1, 2]}})
         self.assertEqual(r.getheader("Content-Type"), "application/json")
+        r, _ = self.req("POST", "/data", body="{bad", headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status, 400)
 
-    def test_redirect_cookie_header_echo(self):
+    def test_cross_site_posts_are_blocked(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        host = "127.0.0.1:%d" % self.port
+        self.assertEqual(self.req("POST", "/post", body="a=1", headers=dict(form, Origin="http://" + host))[0].status, 200)
+        self.assertEqual(self.req("POST", "/post", body="a=1", headers=dict(form, Origin="http://evil.example"))[0].status, 403)
+        self.assertEqual(self.req("POST", "/post", body="a=1", headers=dict(form, **{"Sec-Fetch-Site": "cross-site"}))[0].status, 403)
+        self.assertEqual(self.req("POST", "/post", body="a=1", headers=dict(form, **{"Sec-Fetch-Site": "same-origin"}))[0].status, 200)
+        self.assertEqual(self.req("POST", "/post", body="a=1", headers=form)[0].status, 200)     # curl, scripts
+
+    def test_redirect_cookie_header(self):
         r, _ = self.req("GET", "/old")
         self.assertEqual((r.status, r.getheader("Location")), (301, "/hello?n=moved"))
         r, _ = self.req("GET", "/cookie")
         self.assertIn("c=v%20w", r.getheader("Set-Cookie"))
         self.assertIn("HttpOnly", r.getheader("Set-Cookie"))
         self.assertEqual(r.getheader("X-Test"), "1")
-        self.assertEqual(self.req("GET", "/echo")[1], b"<b>raw</b>5")
 
     def test_session_cookie_roundtrip_and_tamper(self):
         r, _ = self.req("GET", "/counter")
@@ -189,17 +210,14 @@ class Server(unittest.TestCase):
         _, d = self.req("GET", "/counter", headers={"Cookie": bad})
         self.assertIn(b"<strong>1</strong>", d)                      # a forged cookie starts a fresh session
 
-    def test_csrf_and_guestbook(self):
-        r, d = self.req("GET", "/guestbook")
-        sc = r.getheader("Set-Cookie").split(";")[0]
-        token = d.decode().split('name="_csrf" value="')[1].split('"')[0]
-        form = {"Content-Type": "application/x-www-form-urlencoded", "Cookie": sc}
-        r, _ = self.req("POST", "/guestbook", body="name=a&message=b", headers=form)
-        self.assertEqual(r.status, 403)
-        body = urllib.parse.urlencode({"name": "Ann", "message": "<script>x</script>", "_csrf": token})
+    def test_guestbook(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        r, _ = self.req("POST", "/guestbook", body="name=&message=b", headers=form)
+        self.assertIn(b"Please fill in both fields", self.req("POST", "/guestbook", body="name=&message=b", headers=form)[1])
+        body = urllib.parse.urlencode({"name": "Ann", "message": "<script>x</script>"})
         r, _ = self.req("POST", "/guestbook", body=body, headers=form)
         self.assertEqual((r.status, r.getheader("Location")), (302, "/guestbook"))
-        _, d = self.req("GET", "/guestbook", headers={"Cookie": sc})
+        _, d = self.req("GET", "/guestbook")
         self.assertIn(b"&lt;script&gt;x&lt;/script&gt;", d)
         self.assertNotIn(b"<script>x", d)
 
@@ -208,6 +226,7 @@ class Server(unittest.TestCase):
         self.assertEqual(r.status, 500)
         self.assertIn(b"ZeroDivisionError", d)
         self.assertIn(b"boom.pyp", d)
+        self.assertIn(b"line 2", d)
 
     def test_keep_alive_and_head(self):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
