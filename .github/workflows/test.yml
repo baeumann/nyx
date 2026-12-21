@@ -26,6 +26,32 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -u tests/test_nyx.py
+      - run: python -u tests/test_scale.py
+      - run: python -u tests/test_examples.py
+
+  postgres:
+    name: postgresql
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: nyx
+          POSTGRES_DB: nyxtest
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NYX_TEST_PG: postgresql://postgres:nyx@127.0.0.1:5432/nyxtest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install "psycopg[binary]"
+      - run: python -u tests/test_scale.py
+      - run: python -u tests/test_examples.py
 
   nython:
     name: nython ${{ matrix.name }}
@@ -61,3 +87,5 @@ jobs:
           [ -f "$exe.exe" ] && exe="$exe.exe"
           "$exe" --nython-version </dev/null
           NYX_RUN="$exe" python -u tests/test_nyx.py
+          NYX_RUN="$exe" python -u tests/test_scale.py
+          NYX_RUN="$exe" python -u tests/test_examples.py
