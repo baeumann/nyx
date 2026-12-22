@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""End-to-end tests of the two example sites (examples/reddit, examples/tube): real HTTP, real accounts, real uploads,
+"""End-to-end tests of the two example apps (examples/forum.nyx, examples/video_site.nyx): real HTTP, real accounts, real uploads,
 live updates over SSE and WebSockets.   python tests/test_examples.py     (NYX_RUN / NYX_TEST_PG work like in test_scale.py)"""
 import http.client, json, os, re, shutil, sys, tempfile, time, unittest, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from test_scale import free_port, start, sse_open, sse_events, ws_open, ws_recv, ws_send   # noqa: E402
+from test_scale import free_port, leftovers, start, sse_open, sse_events, ws_open, ws_recv, ws_send   # noqa: E402
 
 
 class Site(unittest.TestCase):
@@ -16,10 +16,10 @@ class Site(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="nyx-ex-")
-        cls.www = os.path.join(cls.tmp, "www")
-        shutil.copytree(os.path.join(ROOT, "examples", cls.example), cls.www)
+        cls.app = os.path.join(cls.tmp, cls.example)
+        shutil.copy(os.path.join(ROOT, "examples", cls.example), cls.app)
         cls.port = free_port()
-        cls.proc = start(cls.www, cls.port, "--threads", "4", env=dict(cls.env, NYX_SECRET="x", TUBE_DATA=os.path.join(cls.tmp, "data")))
+        cls.proc = start(cls.app, cls.port, "--threads", "4", env=dict(cls.env, NYX_SECRET="x", VIDEO_DATA=os.path.join(cls.tmp, "data")))
 
     @classmethod
     def tearDownClass(cls):
@@ -57,8 +57,8 @@ class Site(unittest.TestCase):
         return jar
 
 
-class Reddit(Site):
-    example = "reddit"
+class Forum(Site):
+    example = "forum.nyx"
 
     def test_forum_flow(self):
         alice, bob = self.signup("alice"), self.signup("bob")
@@ -66,13 +66,13 @@ class Reddit(Site):
         self.assertEqual(r.status, 200)
         self.assertIn("Nothing here yet", d)
         # anonymous visitors are sent to the login page and come back afterwards
-        r, _ = self.req("POST", "/r/general", {"title": "x"})
-        self.assertEqual((r.status, r.getheader("Location")), (302, "/login?next=%2Fr%2Fgeneral"))
+        r, _ = self.req("POST", "/b/general", {"title": "x"})
+        self.assertEqual((r.status, r.getheader("Location")), (302, "/login?next=%2Fb%2Fgeneral"))
         # alice posts (the title has HTML in it: it must come out escaped)
-        r, _ = self.req("POST", "/r/general", {"title": "Hello <script>alert(1)</script>", "body": "first post\nsecond line"}, alice)
+        r, _ = self.req("POST", "/b/general", {"title": "Hello <script>alert(1)</script>", "body": "first post\nsecond line"}, alice)
         self.assertEqual(r.status, 302)
         post_url = r.getheader("Location")
-        self.assertRegex(post_url, r"^/r/general/\d+$")
+        self.assertRegex(post_url, r"^/b/general/\d+$")
         pid = post_url.rsplit("/", 1)[1]
         r, d = self.req("GET", post_url, jar=bob)
         self.assertIn("Hello &lt;script&gt;alert(1)&lt;/script&gt;", d)
@@ -87,38 +87,38 @@ class Reddit(Site):
         self.assertEqual(json.loads(ev[0][0][6:])["user"], "bob")
         r, d = self.req("GET", post_url, jar=alice)
         self.assertIn("nice &lt;b&gt;post&lt;/b&gt;", d)
-        self.assertIn("1 comments", self.req("GET", "/r/general")[1])
+        self.assertIn("1 comments", self.req("GET", "/b/general")[1])
         # a reply
         cid = re.search(r'name="parent" value="(\d+)"', d).group(1)
         self.req("POST", post_url, {"body": "thanks", "parent": cid}, alice)
         d = self.req("GET", post_url)[1]
-        self.assertRegex(d, r'margin-left: 1\.2em[^>]*>\s*<div style="display:flex;gap:\.6em">(?s:.)*?thanks')
+        self.assertRegex(d, r'margin-left: 1\.2em[^>]*>\s*<div style="display: flex; gap: 0\.6em">(?s:.)*?thanks')
         # voting: up, again = take it back, down; scores follow
         score = lambda: int(re.search(r'<b>(-?\d+)</b>', self.req("GET", post_url)[1]).group(1))
-        form = {"kind": "post", "id": pid, "dir": "up", "next": post_url}
+        form = {"kind": "post", "id": pid, "direction": "up", "next": post_url}
         self.req("POST", "/vote", form, bob)
         self.assertEqual(score(), 1)
         self.req("POST", "/vote", form, bob)
         self.assertEqual(score(), 0)
-        self.req("POST", "/vote", dict(form, dir="down"), bob)
-        self.req("POST", "/vote", dict(form, dir="down"), alice)
+        self.req("POST", "/vote", dict(form, direction="down"), bob)
+        self.req("POST", "/vote", dict(form, direction="down"), alice)
         self.assertEqual(score(), -2)
-        self.req("POST", "/vote", dict(form, dir="up"), bob)                    # change of mind: -1 -> +1
+        self.req("POST", "/vote", dict(form, direction="up"), bob)                    # change of mind: -1 -> +1
         self.assertEqual(score(), 0)
         # the next url is never an open redirect
         r, _ = self.req("POST", "/vote", dict(form, next="//evil.example"), bob)
         self.assertEqual(r.getheader("Location"), "/")
         # front page (hot and new) and profile
         self.assertIn("Hello &lt;script&gt;", self.req("GET", "/?sort=new")[1])
-        self.assertIn("r/general", self.req("GET", "/")[1])
+        self.assertIn("/b/general", self.req("GET", "/")[1])
         self.assertIn("alice", self.req("GET", "/u/alice")[1])
         self.assertEqual(self.req("GET", "/u/nobody")[0].status, 404)
-        self.assertEqual(self.req("GET", "/r/x")[0].status, 404)            # board names need 2+ characters
-        self.assertEqual(self.req("GET", "/r/general/99999")[0].status, 404)
+        self.assertEqual(self.req("GET", "/b/x")[0].status, 404)            # board names need 2+ characters
+        self.assertEqual(self.req("GET", "/b/general/99999")[0].status, 404)
 
     def test_cross_site_vote_is_blocked(self):
         bob = self.signup("mallory")
-        r, _ = self.req("POST", "/vote", {"kind": "post", "id": "1", "dir": "up"}, bob, headers={"Sec-Fetch-Site": "cross-site"})
+        r, _ = self.req("POST", "/vote", {"kind": "post", "id": "1", "direction": "up"}, bob, headers={"Sec-Fetch-Site": "cross-site"})
         self.assertEqual(r.status, 403)
 
     def test_login_logout(self):
@@ -134,8 +134,8 @@ class Reddit(Site):
         self.assertIn("log in", self.req("GET", "/", jar=jar)[1])
 
 
-class Tube(Site):
-    example = "tube"
+class Video(Site):
+    example = "video_site.nyx"
 
     def multipart(self, title, filename, data):
         b = "----t" + os.urandom(6).hex()
@@ -146,23 +146,24 @@ class Tube(Site):
 
     def test_upload_seek_and_live_chat(self):
         uploader = self.signup("uma")
+        before = set(os.listdir(tempfile.gettempdir()))
         video = os.urandom(5 * 1024 * 1024 + 123)
         body, h = self.multipart("My <b>clip</b>", "../clip.mp4", video)
         r, d = self.req("POST", "/upload", jar=uploader, headers=h, raw=body)
         self.assertEqual(r.status, 302, d)
         watch = r.getheader("Location")
         vid = watch.rsplit("/", 1)[1]
-        self.assertFalse([f for f in os.listdir(tempfile.gettempdir()) if f.startswith("nyx-up-") or f.startswith("nyx-body-")])
+        self.assertEqual(leftovers(before), [])
         # the file lives outside the web folder and can't be fetched by name
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "data", vid + ".mp4")))
         self.assertEqual(self.req("GET", "/data/%s.mp4" % vid)[0].status, 404)
         # watch page, whole file, seeking
         self.assertIn("My &lt;b&gt;clip&lt;/b&gt;", self.req("GET", watch)[1])
-        r, d = self.req("GET", "/v/" + vid)
+        r, d = self.req("GET", "/video/" + vid)
         self.assertEqual((r.status, d == video, r.getheader("Content-Type")), (200, True, "video/mp4"))
-        r, d = self.req("GET", "/v/" + vid, headers={"Range": "bytes=1000000-1000999"})
+        r, d = self.req("GET", "/video/" + vid, headers={"Range": "bytes=1000000-1000999"})
         self.assertEqual((r.status, d == video[1000000:1001000]), (206, True))
-        r, d = self.req("GET", "/v/" + vid, headers={"Range": "bytes=-10"})
+        r, d = self.req("GET", "/video/" + vid, headers={"Range": "bytes=-10"})
         self.assertEqual((r.status, d == video[-10:]), (206, True))
         self.assertIn("1 views", self.req("GET", watch)[1])             # only the playback start counted, not the seeks
         # wrong types are refused
@@ -192,8 +193,8 @@ class Tube(Site):
         body, h = self.multipart("Counted", "c.webm", os.urandom(3000))
         vid = self.req("POST", "/upload", jar=u, headers=h, raw=body)[0].getheader("Location").rsplit("/", 1)[1]
         for _ in range(3):
-            self.req("GET", "/v/" + vid, headers={"Range": "bytes=0-99"})
-        self.req("GET", "/v/" + vid, headers={"Range": "bytes=100-199"})
+            self.req("GET", "/video/" + vid, headers={"Range": "bytes=0-99"})
+        self.req("GET", "/video/" + vid, headers={"Range": "bytes=100-199"})
         self.assertIn("3 views", self.req("GET", "/watch/" + vid)[1])
 
 
@@ -201,14 +202,14 @@ PG = os.environ.get("NYX_TEST_PG")
 
 
 @unittest.skipIf(not PG, "set NYX_TEST_PG=postgres://... to run the forum on PostgreSQL")
-class RedditOnPostgres(Reddit):
-    env = {"NYX_DB": PG or ""}
+class ForumOnPostgres(Forum):
+    env = {"DATABASE_URL": PG or ""}
 
     @classmethod
     def setUpClass(cls):
         import nyx
         con = nyx.DB(PG)
-        for t in ("votes", "comments", "posts", "nyx_users", "nyx_cache", "nyx_rate", "nyx_jobs", "nyx_events"):
+        for t in ("votes", "comments", "posts", "videos", "nyx_users", "nyx_cache", "nyx_rate", "nyx_jobs", "nyx_events", "nyx_metrics"):
             con.script("DROP TABLE IF EXISTS %s" % t)
         super().setUpClass()
 

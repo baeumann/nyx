@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""Tests of the single-file .nyx apps: the format and its error messages, routing, layouts, CSS/JS, live connections,
+jobs, reload, bundling, the managed database (configuration, SQLite fallback, Table API) and the runtime metrics.
+    python tests/test_app_format.py        (NYX_RUN / NYX_TEST_PG work like in test_scale.py)"""
+import gzip, http.client, json, os, shutil, subprocess, sys, tempfile, textwrap, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, ROOT)
+import nyx
+from test_scale import free_port, sse_events, sse_open, start, ws_open, ws_recv, ws_send   # noqa: E402
+
+APP = r'''
+<application name="Test shop" version="1.0">
+
+    <configuration>
+        <setting name="metrics_address" value="/metrics" />
+        <setting name="health_address" value="/health" />
+        <setting name="login_page" value="/sign-in" />
+
+        <database sqlite_file="shop.db">
+            <table name="items">
+                <column name="name"   type="short_text" length="50" required="yes" />
+                <column name="price"  type="decimal" default="0" />
+                <column name="active" type="yes_no" default="yes" />
+                <index columns="name" unique="yes" />
+            </table>
+        </database>
+    </configuration>
+
+
+    <shared_code>
+        def shout(text):
+            return text.upper() + "!"
+    </shared_code>
+
+
+    <stylesheet>
+        body { color: #123456; }
+    </stylesheet>
+
+    <stylesheet>
+        h1 { margin: 0; }
+    </stylesheet>
+
+    <script>
+        window.shop = "ready";
+    </script>
+
+
+    <layout>
+        <!doctype html>
+        <html><head><title><show value="page_title or application_name" /></title></head>
+        <body><nav>menu</nav><show raw="page_content" /></body></html>
+    </layout>
+
+    <layout name="plain">
+        <main><show raw="page_content" /></main>
+    </layout>
+
+    <partial name="badge">
+        <b class="badge"><show value="label" /></b>
+    </partial>
+
+
+    <page address="/" title="Home">
+        <logic>
+            names = ["tea", "<coffee>", "milk"]
+        </logic>
+        <content>
+            <h1>Home</h1>
+            <comment>this never reaches the browser</comment>
+            <repeat for="name" in="names">
+                <li><show value="name" /> <include partial="badge" label="shout(name)" /></li>
+            <when_empty />
+                <p>nothing</p>
+            </repeat>
+            <repeat for="x" in="[]">
+                <i>x</i>
+            <when_empty />
+                <p id="empty">no items</p>
+            </repeat>
+            <set name="total" value="len(names) * 2" />
+            <if condition="total == 7">seven
+            <otherwise_if condition="total == 6" />six
+            <otherwise />other
+            </if>
+            <show raw="'<em>raw</em>'" />
+        </content>
+    </page>
+
+    <page address="/plain" layout="plain"><content>plain page</content></page>
+    <page address="/bare" layout="none"><content>bare</content></page>
+
+    <page address="/users/me"><content>me page</content></page>
+    <page address="/users/{user_id}"><content>user <show value="route_parameters['user_id']" /></content></page>
+    <page address="/files/{path...}" layout="none"><content>path=<show value="route_parameters['path']" /></content></page>
+
+    <page address="/form" methods="POST" layout="none"><content>posted <show value="form_fields.get('a', '')" /></content></page>
+
+    <page address="/secret" requires_login="yes" layout="none"><content>secret</content></page>
+    <page address="/admin" requires_role="admin" layout="none"><content>admin</content></page>
+
+    <page address="/boom"><logic>
+        value = 1
+        value = value / 0
+    </logic></page>
+
+    <action address="/api/items" methods="GET POST">
+        <logic>
+            items = database["items"]
+            if request_method == "POST":
+                new_id = items.add(name=form_fields["name"], price=float(form_fields.get("price", "0")))
+                respond_with_json({"id": new_id}, 201)
+            respond_with_json({"items": items.find(order_by="name"), "count": items.count()})
+        </logic>
+    </action>
+
+    <action address="/queue" methods="POST">
+        <logic>
+            background_jobs.add("write_note", text=form_fields["text"])
+            respond_with_text("queued")
+        </logic>
+    </action>
+
+    <background_job name="write_note">
+        <logic>
+            with open(os.path.join(os.getcwd(), "note.out"), "a") as handle:
+                handle.write(text + "\n")
+        </logic>
+    </background_job>
+
+    <event_stream address="/events/{room}" channel="'room:' + route_parameters['room']" />
+
+    <action address="/say/{room}" methods="POST">
+        <logic>
+            publish_message("room:" + route_parameters["room"], {"text": form_fields["text"]})
+            respond_with_text("ok")
+        </logic>
+    </action>
+
+    <live_connection address="/echo">
+        <logic>
+            greeting = "hello"
+        </logic>
+        <when_opened>
+            connection.send({"greeting": greeting})
+        </when_opened>
+        <when_message_received>
+            connection.send({"echo": message})
+        </when_message_received>
+    </live_connection>
+
+    <error_page status="404"><content>custom 404 for <show value="request.path" /></content></error_page>
+
+    <asset address="/robots.txt" type="text/plain">
+        User-agent: *
+        Disallow: /private
+    </asset>
+
+</application>
+'''
+
+
+def error_of(text):
+    try:
+        nyx.parse_app(textwrap.dedent(text), "bad.nyx")
+    except nyx.TemplateError as ex:
+        return str(ex)
+    raise AssertionError("expected a TemplateError")
+
+
+class Format(unittest.TestCase):
+    """The parser and its messages (no server)."""
+
+    def test_good_app_parses(self):
+        app = nyx.parse_app(APP, "shop.nyx")
+        self.assertEqual((app.name, app.version), ("Test shop", "1.0"))
+        self.assertIn("/assets/app.css", app.assets)
+        self.assertIn("body { color: #123456; }", app.css)
+        self.assertIn("h1 { margin: 0; }", app.css)                  # several <stylesheet> parts are joined
+        self.assertEqual(sorted(app.layouts), ["default", "plain"])
+        self.assertEqual([t["name"] for t in app.tables], ["items"])
+
+    def test_errors_say_the_line(self):
+        self.assertIn("bad.nyx:1: the file must start with <application", error_of("<page></page>"))
+        self.assertIn("never closed", error_of('<application name="x">\n<page address="/">\n<content>hi</content>\n</application>'))
+        self.assertIn("bad.nyx:3: <banana> is not allowed inside <application>",
+                      error_of('<application name="x">\n\n<banana>\n</banana></application>'))
+        self.assertIn('bad.nyx:2: <show> needs exactly one of value=', error_of(
+            '<application name="x"><page address="/">\n<content><show /></content></page></application>'))
+        self.assertIn("bad.nyx:4: <otherwise /> only works inside <if>", error_of(
+            '<application name="x"><page address="/">\n<content>\n\n<otherwise />\n</content></page></application>'))
+        self.assertIn("bad.nyx:3: </if> closes nothing", error_of(
+            '<application name="x"><page address="/">\n<content>\n</if></content></page></application>'))
+        self.assertIn('bad.nyx:3: <if> is opened here but never closed', error_of(
+            '<application name="x"><page address="/">\n<content>\n<if condition="1">x</content></page></application>'))
+        self.assertIn('needs address="/something"', error_of('<application name="x"><page><content>x</content></page></application>'))
+        self.assertIn("bad address part", error_of('<application name="x"><page address="/a/{b"><content>x</content></page></application>'))
+
+    def test_python_errors_point_into_the_app_file(self):
+        message = error_of('<application name="x">\n<page address="/">\n<logic>\n    x = (1 +\n</logic>\n</page></application>')
+        self.assertRegex(message, r"bad\.nyx:\d+:")
+
+    def test_configuration_rules(self):
+        self.assertIn("belongs at the very start", error_of(
+            '<application name="x"><shared_code>x = 1</shared_code><configuration></configuration></application>'))
+        self.assertIn("unknown setting", error_of(
+            '<application name="x"><configuration><setting name="speed" value="9" /></configuration></application>'))
+        self.assertIn("is not one of", error_of(
+            '<application name="x"><configuration><database><table name="t"><column name="a" type="banana" /></table></database>'
+            '</configuration></application>'))
+        self.assertIn("no attribute 'nope'", error_of(
+            '<application name="x"><configuration><database nope="1"></database></configuration></application>'))
+        self.assertIn('"id" is added for you', error_of(
+            '<application name="x"><configuration><database><table name="t"><column name="id" type="text" /></table></database>'
+            '</configuration></application>'))
+
+
+class Served(unittest.TestCase):
+    app_text = APP
+    extra = ()
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="nyx-app-")
+        cls.path = os.path.join(cls.tmp, "shop.nyx")
+        with open(cls.path, "w") as f:
+            f.write(cls.app_text)
+        cls.port = free_port()
+        cls.proc = start(cls.path, cls.port, "--threads", "4", *cls.extra, env={"NYX_SECRET": "x"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(5)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def get(self, path, method="GET", body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data.decode("utf-8", "replace")
+
+    def post(self, path, fields):
+        import urllib.parse
+        return self.get(path, "POST", urllib.parse.urlencode(fields), {"Content-Type": "application/x-www-form-urlencoded"})
+
+
+class Pages(Served):
+    def test_home_page_tags(self):
+        r, d = self.get("/")
+        self.assertEqual(r.status, 200)
+        self.assertIn("<title>Home</title>", d)
+        self.assertIn("<nav>menu</nav>", d)                          # the default layout
+        self.assertIn('<link rel="stylesheet" href="/assets/app.css">', d)   # added automatically
+        self.assertIn('<script src="/assets/app.js" defer></script>', d)
+        self.assertIn("<li>tea", d)
+        self.assertIn("&lt;coffee&gt;", d)                           # show value="..." is escaped
+        self.assertIn('<b class="badge">TEA!</b>', d)                # partial with an argument
+        self.assertIn("<em>raw</em>", d)                             # show raw="..." is not
+        self.assertNotIn("never reaches", d)
+        self.assertIn('<p id="empty">no items</p>', d)               # <when_empty />
+        self.assertNotIn("nothing", d)
+        self.assertIn("six", d)
+        self.assertNotIn("seven", d)
+
+    def test_layouts(self):
+        self.assertIn("<main>plain page</main>", self.get("/plain")[1])
+        self.assertEqual(self.get("/bare")[1].strip(), "bare")
+
+    def test_routing_specificity_and_methods(self):
+        self.assertIn("me page", self.get("/users/me")[1])
+        self.assertIn("user 42", self.get("/users/42")[1])
+        self.assertIn("path=a/b/c.txt", self.get("/files/a/b/c.txt")[1])
+        self.assertEqual(self.get("/files")[0].status, 404)            # the rest needs at least one part
+        r, d = self.get("/form")
+        self.assertEqual((r.status, r.getheader("Allow")), (405, "POST"))
+        self.assertIn("posted 7", self.post("/form", {"a": "7"})[1])
+        self.assertEqual(self.get("/users/1/extra")[0].status, 404)
+
+    def test_custom_404_and_assets(self):
+        r, d = self.get("/nothing/here")
+        self.assertEqual(r.status, 404)
+        self.assertIn("custom 404 for /nothing/here", d)
+        r, d = self.get("/robots.txt")
+        self.assertIn("Disallow: /private", d)
+        r, d = self.get("/assets/app.css")
+        self.assertEqual(r.getheader("Content-Type"), "text/css; charset=utf-8")
+        self.assertIn("#123456", d)
+        etag = r.getheader("ETag")
+        self.assertEqual(self.get("/assets/app.css", headers={"If-None-Match": etag})[0].status, 304)
+        self.assertIn('window.shop = "ready"', self.get("/assets/app.js")[1])
+
+    def test_login_and_role_guards(self):
+        r, _ = self.get("/secret", headers={"Accept": "text/html"})
+        self.assertEqual((r.status, r.getheader("Location")), (302, "/sign-in?next=%2Fsecret"))
+        self.assertEqual(self.get("/secret", headers={"Accept": "application/json"})[0].status, 401)
+        self.assertEqual(self.get("/admin", headers={"Accept": "application/json"})[0].status, 401)
+
+    def test_crash_page_names_the_app_file_line(self):
+        r, d = self.get("/boom")
+        self.assertEqual(r.status, 500)
+        self.assertIn("ZeroDivisionError", d)
+        self.assertRegex(d, r"page &quot;shop\.nyx&quot;, line \d+")
+        self.assertIn("value = value / 0", d)
+
+    def test_database_api_and_declared_tables(self):
+        r, d = self.post("/api/items", {"name": "pear", "price": "1.5"})
+        self.assertEqual((r.status, json.loads(d)["id"] > 0), (201, True))
+        self.post("/api/items", {"name": "apple"})
+        data = json.loads(self.get("/api/items")[1])
+        self.assertEqual([i["name"] for i in data["items"]], ["apple", "pear"])
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["items"][1]["price"], 1.5)
+        self.assertEqual(data["items"][0]["price"], 0)               # the declared default
+        self.assertEqual(self.post("/api/items", {"name": "pear"})[0].status, 500)   # unique index
+
+    def test_background_job_runs(self):
+        self.post("/queue", {"text": "from the job"})
+        note = os.path.join(self.tmp, "note.out")
+        for _ in range(60):
+            if os.path.exists(note):
+                break
+            time.sleep(0.1)
+        with open(note) as f:
+            self.assertIn("from the job", f.read())
+
+    def test_event_stream_and_live_connection(self):
+        s, _ = sse_open(self.port, "/events/blue")
+        time.sleep(0.3)
+        self.post("/say/blue", {"text": "hi"})
+        self.post("/say/red", {"text": "not for blue"})
+        events = sse_events(s, 1)
+        s.close()
+        self.assertEqual(json.loads(events[0][0][6:])["text"], "hi")
+        w, _, _ = ws_open(self.port, "/echo")
+        self.assertEqual(json.loads(ws_recv(w)[1]), {"greeting": "hello"})
+        ws_send(w, "ping")
+        self.assertEqual(json.loads(ws_recv(w)[1]), {"echo": "ping"})
+        w.close()
+
+    def test_reload_keeps_the_old_app_on_errors(self):
+        original = self.app_text
+        try:
+            with open(self.path, "w") as f:
+                f.write(original.replace("<h1>Home</h1>", "<h1>Changed</h1>"))
+            for _ in range(40):
+                time.sleep(0.25)
+                if "Changed" in self.get("/")[1]:
+                    break
+            self.assertIn("Changed", self.get("/")[1])
+            with open(self.path, "w") as f:
+                f.write(original.replace("<h1>Home</h1>", "<h1>Home</h1><if condition='1'>"))
+            time.sleep(1.6)
+            r, d = self.get("/")
+            self.assertEqual(r.status, 500)
+            self.assertIn("never closed", d)                          # debug mode explains
+            with open(self.path, "w") as f:
+                f.write(original)
+            for _ in range(40):
+                time.sleep(0.25)
+                if self.get("/")[0].status == 200:
+                    break
+            self.assertIn("<h1>Home</h1>", self.get("/")[1])
+        finally:
+            with open(self.path, "w") as f:
+                f.write(original)
+
+
+class Bundle(unittest.TestCase):
+    def test_bundle_runs_alone_and_does_not_reload(self):
+        tmp = tempfile.mkdtemp(prefix="nyx-bundle-")
+        try:
+            app = os.path.join(tmp, "shop.nyx")
+            with open(app, "w") as f:
+                f.write(APP)
+            out = os.path.join(tmp, "shop_bundle.py")
+            run = os.environ.get("NYX_RUN", sys.executable).split()
+            self.assertEqual(subprocess.run(run + [os.path.join(ROOT, "nyx.py"), "--bundle", app, "-o", out], capture_output=True).returncode, 0)
+            os.remove(app)                                           # the bundle needs nothing else
+            work = os.path.join(tmp, "run")
+            os.makedirs(work)
+            port = free_port()
+            p = subprocess.Popen(run + [out, "--port", str(port)], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                for _ in range(80):
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        c.request("GET", "/")
+                        r = c.getresponse()
+                        body = r.read().decode()
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                self.assertEqual(r.status, 200)
+                self.assertIn("<h1>Home</h1>", body)
+                self.assertTrue(os.path.exists(os.path.join(work, "shop.db")))   # the database lives next to where it runs
+            finally:
+                p.terminate()
+                p.wait(5)
+            with open(out) as f:
+                text = f.read()
+            self.assertNotIn("Home</h1>", text)                      # not readable in the bundle: it is compressed
+            self.assertIn("EMBEDDED", text)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bundle_refuses_a_broken_app(self):
+        tmp = tempfile.mkdtemp(prefix="nyx-bundle-")
+        try:
+            app = os.path.join(tmp, "bad.nyx")
+            with open(app, "w") as f:
+                f.write('<application name="x"><page address="/"><content><if condition="1"></content></page></application>')
+            run = os.environ.get("NYX_RUN", sys.executable).split()
+            r = subprocess.run(run + [os.path.join(ROOT, "nyx.py"), "--bundle", app], capture_output=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(b"never closed", r.stderr)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Database(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nyx-db-")
+        self.db = nyx.open_database(None, os.path.join(self.tmp, "t.db"))
+        nyx._declare(self.db, [{"name": "notes", "columns": [
+            {"name": "title", "type": "short_text", "length": "20", "required": "yes"},
+            {"name": "stars", "type": "whole_number", "default": "0"}], "indexes": [{"columns": "stars"}]}])
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_table_api(self):
+        notes = self.db["notes"]
+        a = notes.add(title="alpha", stars=3)
+        b = notes.add(title="beta")
+        self.assertEqual((notes.get(a).title, notes.get(b).stars, notes.count(), notes.exists(title="beta")), ("alpha", 0, 2, True))
+        self.assertEqual([r.title for r in notes.find(order_by="stars DESC")], ["alpha", "beta"])
+        self.assertEqual([r.title for r in notes.find(order_by="title DESC, id", limit=1)], ["beta"])
+        self.assertEqual(notes.find_one(title="nope"), None)
+        self.assertTrue(notes.update(a, stars=5))
+        self.assertEqual(notes.get(a).stars, 5)
+        self.assertTrue(notes.remove(b))
+        self.assertFalse(notes.remove(b))
+        self.assertEqual(notes.count(stars=None), 0)
+
+    def test_names_are_checked(self):
+        notes = self.db["notes"]
+        with self.assertRaisesRegex(ValueError, "has no column 'tittle'"):
+            notes.add(tittle="x")
+        with self.assertRaisesRegex(ValueError, "order_by"):
+            notes.find(order_by="title; DROP TABLE notes")
+        with self.assertRaises(ValueError):
+            self.db.table("notes; DROP TABLE x")
+        self.assertEqual(notes.add(title="a'b\"c; --"), 1)             # values are never part of the SQL
+        self.assertEqual(notes.get(1).title, "a'b\"c; --")
+
+    def test_new_columns_are_added_to_existing_tables(self):
+        self.db["notes"].add(title="old row")
+        said = []
+        nyx._declare(self.db, [{"name": "notes", "columns": [
+            {"name": "title", "type": "short_text", "length": "20", "required": "yes"},
+            {"name": "stars", "type": "whole_number", "default": "0"},
+            {"name": "done", "type": "yes_no", "default": "no"},
+            {"name": "due", "type": "timestamp", "required": "yes"}], "indexes": []}], said.append)
+        self.assertEqual(len(said), 2)
+        row = self.db["notes"].get(1)
+        self.assertEqual((row.title, bool(row.done), row.due), ("old row", False, None))
+        nyx._declare(self.db, [{"name": "notes", "columns": [], "indexes": []}])   # running it again changes nothing, deletes nothing
+        self.assertEqual(self.db["notes"].count(), 1)
+
+    def test_postgres_unreachable_falls_back_to_sqlite(self):
+        said = []
+        db = nyx.open_database("postgresql://nobody:secret@127.0.0.1:1/none", os.path.join(self.tmp, "fallback.db"), say=said.append)
+        self.assertEqual(db.kind, "sqlite")
+        self.assertTrue(db.fallback_reason)
+        self.assertNotIn("secret", said[0] + db.fallback_reason)       # passwords never reach the log
+        self.assertIn("using the SQLite file", said[0])
+        self.assertEqual(db.value("SELECT 1"), 1)
+        with self.assertRaises(Exception):
+            nyx.open_database("postgresql://nobody@127.0.0.1:1/none", "x.db", require_postgres=True, say=said.append)
+
+    def test_env_variable_in_postgres_url(self):
+        os.environ["NYX_TEST_URL_PART"] = "db.example.com"
+        try:
+            app = nyx.parse_app('<application name="x"><configuration><database postgres_url="postgresql://u@${NYX_TEST_URL_PART}/d" />'
+                                '</configuration></application>')
+            self.assertEqual(app.database["postgres_url"], "postgresql://u@db.example.com/d")
+            app = nyx.parse_app('<application name="x"><configuration><database postgres_url="${NYX_SURELY_UNSET}" sqlite_file="z.db" />'
+                                '</configuration></application>')
+            self.assertEqual((app.database["postgres_url"], app.database["sqlite_file"]), (None, "z.db"))
+        finally:
+            del os.environ["NYX_TEST_URL_PART"]
+
+
+class FallbackServer(Served):
+    """A whole app with an unreachable PostgreSQL in its configuration: it runs on SQLite and /health says so."""
+    app_text = APP.replace('<database sqlite_file="shop.db">', '<database postgres_url="postgresql://nobody@127.0.0.1:1/none" sqlite_file="shop.db">')
+
+    def test_runs_and_reports(self):
+        self.assertEqual(self.get("/")[0].status, 200)
+        r, d = self.get("/health")
+        self.assertEqual(r.status, 200)                                # degraded is still serving
+        health = json.loads(d)
+        self.assertEqual(health["status"], "degraded")
+        self.assertIn("running on SQLite", health["reasons"][0])
+        db = json.loads(self.get("/metrics")[1])["database"]
+        self.assertEqual((db["kind"], db["reachable"]), ("sqlite", True))
+        self.assertTrue(db["fallback_reason"])
+
+
+class MetricsUnit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nyx-metrics-")
+        self.site = nyx.Site(os.path.join(self.tmp), db=os.path.join(self.tmp, "m.db"))
+        self.m = self.site.metrics
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_counts_and_percentiles(self):
+        for ms in [1] * 90 + [400] * 9 + [3000]:
+            self.m.record("GET", 200, ms / 1000, "/a", 0, 100)
+        self.m.record("POST", 500, 0.01, "/b", 10, 5)
+        self.m.record("GET", 404, 0.001, "/c", 0, 5)
+        d = self.m.current()
+        self.assertEqual(d["http"]["requests_total"], 102)
+        self.assertEqual(d["http"]["status"]["2xx"], 100)
+        self.assertEqual((d["http"]["status"]["5xx"], d["http"]["status"]["4xx"]), (1, 1))
+        self.assertEqual(d["http"]["methods"], {"GET": 101, "POST": 1})
+        lat = d["http"]["latency_ms"]
+        self.assertEqual((lat["p50"], lat["p95"], lat["slowest"]), (1.0, 500.0, 3000.0))
+        self.assertEqual(d["routes"][0]["route"], "/a")
+        self.assertEqual(d["routes"][0]["requests"], 100)
+        self.assertEqual(d["http"]["request_body_bytes"], 10)
+
+    def test_per_second_history(self):
+        now = int(time.time())
+        self.m.second = now - 3
+        for sec, n in ((now - 3, 4), (now - 1, 2)):
+            self.m._next_second(sec) if sec != self.m.second else None
+            for _ in range(n):
+                self.m.ring_requests[sec % self.m.SECONDS_KEPT] += 1
+        self.m.second = now
+        h = self.m.history(3)
+        self.assertEqual(h["requests"], [4, 0, 2])
+
+    def test_route_labels_are_bounded(self):
+        for i in range(400):
+            self.m.record("GET", 200, 0.001, "/r%d" % i, 0, 0)
+        self.assertLessEqual(len(self.m.routes), 301)
+        self.assertEqual(self.m.requests, 400)
+
+    def test_health_rules(self):
+        d = self.m.current()
+        self.assertEqual(d["health"]["status"], "ok")
+        for _ in range(30):
+            self.m.record("GET", 500, 0.001, "/x", 0, 0)
+        self.m.ring_errors[self.m.second % self.m.SECONDS_KEPT - 1] += 30
+        self.m.ring_requests[self.m.second % self.m.SECONDS_KEPT - 1] += 30
+        self.assertEqual(self.m.current()["health"]["status"], "degraded")
+
+    def test_prometheus_text(self):
+        self.m.record("GET", 200, 0.002, "/", 0, 10)
+        text = self.m.prometheus()
+        self.assertIn("nyx_http_requests_total 1", text)
+        self.assertIn("# TYPE nyx_http_requests_total counter", text)
+        self.assertIn('nyx_http_responses_total{class="2xx"} 1', text)
+
+    def test_cost_of_record_is_tiny(self):
+        t = time.perf_counter()
+        for _ in range(50000):
+            self.m.record("GET", 200, 0.0007, "/", 0, 600)
+        per_call = (time.perf_counter() - t) / 50000
+        self.assertLess(per_call, 20e-6)                              # measured: about 1 microsecond
+
+
+class MetricsServer(Served):
+    app_text = APP.replace('<setting name="metrics_address" value="/metrics" />',
+                           '<setting name="metrics_address" value="/metrics" />\n<setting name="metrics_token" value="s3cret" />')
+
+    def test_token_json_prometheus_and_routes(self):
+        self.assertEqual(self.get("/metrics")[0].status, 401)
+        self.assertEqual(self.get("/metrics?token=wrong")[0].status, 401)
+        for _ in range(5):
+            self.get("/")
+        self.get("/boom")
+        self.get("/users/7")
+        self.get("/nope")
+        r, d = self.get("/metrics", headers={"Authorization": "Bearer s3cret"})
+        self.assertEqual(r.status, 200)
+        data = json.loads(d)
+        self.assertGreaterEqual(data["http"]["requests_total"], 8)
+        self.assertGreaterEqual(data["http"]["status"]["5xx"], 1)
+        self.assertGreaterEqual(data["http"]["status"]["4xx"], 1)
+        routes = {x["route"]: x for x in data["routes"]}
+        self.assertEqual(routes["/"]["requests"], 5)
+        self.assertIn("/users/{user_id}", routes)                       # the pattern, not /users/7: the labels stay few
+        self.assertIn("(error 404)", routes)
+        self.assertIsNotNone(data["system"]["memory_bytes"] if sys.platform != "win32" else 1)
+        self.assertGreater(data["database"]["queries_total"], 0)
+        self.assertEqual(data["health"]["status"], "ok")
+        prom = self.get("/metrics?format=prometheus&token=s3cret")
+        self.assertIn("text/plain", prom[0].getheader("Content-Type"))
+        self.assertIn("nyx_http_requests_total", prom[1])
+        history = json.loads(self.get("/metrics?show=history&seconds=10&token=s3cret")[1])
+        self.assertEqual(history["seconds"], 10)
+        self.assertEqual(len(history["requests"]), 10)
+
+    def test_live_numbers(self):
+        s, _ = sse_open(self.port, "/events/m")
+        time.sleep(0.3)
+        data = json.loads(self.get("/metrics?token=s3cret")[1])
+        self.assertEqual(data["streams"]["sse"], 1)
+        self.assertGreaterEqual(data["http"]["connections"], 1)
+        s.close()
+        time.sleep(0.5)
+        self.assertEqual(json.loads(self.get("/metrics?token=s3cret")[1])["streams"]["sse"], 0)
+
+
+@unittest.skipIf(not hasattr(os, "fork"), "workers need fork")
+class MetricsWorkers(Served):
+    extra = ("--workers", "2")
+
+    def test_cluster_adds_the_workers_together(self):
+        for _ in range(30):
+            self.get("/")
+        seen = 0
+        for _ in range(40):                                            # the workers share their numbers every 5 seconds
+            time.sleep(0.5)
+            data = json.loads(self.get("/metrics?show=cluster")[1])
+            seen = data["processes"]
+            if seen == 2 and data["requests_total"] >= 30:
+                break
+        self.assertEqual(seen, 2)
+        self.assertGreaterEqual(data["requests_total"], 30)
+        self.assertEqual(len(data["per_process"]), 2)
+        self.assertEqual(len({p["pid"] for p in data["per_process"]}), 2)
+
+
+class Dashboard(Served):
+    """The example app that shows the metrics (examples/metrics_dashboard.nyx)."""
+    with open(os.path.join(ROOT, "examples", "metrics_dashboard.nyx")) as _f:
+        app_text = _f.read()
+
+    def test_dashboard_shows_the_numbers_it_causes(self):
+        r, page = self.get("/")
+        self.assertEqual(r.status, 200)
+        self.assertIn('id="health"', page)
+        self.assertIn("/assets/app.js", page)
+        for kind in ["fast"] * 6 + ["slow"] * 2 + ["database"] * 3 + ["error", "missing"]:
+            self.get("/work/" + kind)
+        data = json.loads(self.get("/api/metrics")[1])
+        routes = {x["route"]: x for x in data["routes"]}
+        self.assertEqual(routes["/work/{kind}"]["requests"], 13)
+        self.assertEqual(routes["/work/{kind}"]["errors"], 1)
+        self.assertEqual(data["http"]["status"]["5xx"], 1)
+        self.assertEqual(data["http"]["status"]["4xx"], 1)
+        self.assertGreater(routes["/work/{kind}"]["slowest_ms"], 40)    # the slow pages sleep 50-250 ms
+        self.assertGreaterEqual(data["database"]["queries_total"], 6)
+        self.assertEqual(json.loads(self.get("/work/database")[1])["visits"], 4)
+        history = json.loads(self.get("/api/history")[1])
+        self.assertEqual(len(history["requests"]), 60)
+        self.assertEqual(json.loads(self.get("/api/cluster")[1])["processes"], 1)
+        self.assertEqual(self.get("/health")[0].status, 200)
+        self.assertIn("nyx_http_requests_total", self.get("/metrics?format=prometheus")[1])
+
+
+class Examples(unittest.TestCase):
+    def test_every_example_app_parses(self):
+        folder = os.path.join(ROOT, "examples")
+        names = [n for n in os.listdir(folder) if n.endswith(".nyx")]
+        self.assertGreaterEqual(len(names), 3)
+        for name in names:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                nyx.parse_app(f.read(), name)
+        nyx.parse_app(nyx._STARTER_APP, "starter.nyx")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

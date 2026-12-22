@@ -1,0 +1,58 @@
+name: Build native programs
+
+# Builds the example apps into ONE native program each (nyx + app + certificates, compiled with Nuitka) on Linux, macOS
+# and Windows, starts each program and checks that it answers over https with its built-in certificate (build.py does
+# that test by itself).  The programs are kept as downloads of the run.
+#
+# To build your own app: replace examples/forum.nyx below with your .nyx file, and use --certificate / --private-key
+# (stored as repository secrets, see the comment at "Real certificate") instead of --self-signed.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,   os: ubuntu-22.04 }
+          - { name: macos-arm64,    os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the build tools
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install nuitka zstandard "psycopg[binary]"
+          if [ "${{ runner.os }}" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y patchelf; fi
+
+      - name: Build the forum example (self-signed certificate)
+        shell: bash
+        run: python build.py examples/forum.nyx --name forum --self-signed localhost --lto
+
+      # Real certificate: keep the files in repository secrets, write them to disk here and pass
+      #   --certificate server.pem --private-key server.key
+      # to build.py instead of --self-signed.
+
+      - name: Build the metrics dashboard example (plain http, for use behind a proxy)
+        shell: bash
+        run: python build.py examples/metrics_dashboard.nyx --name pulse
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: nyx-apps-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error

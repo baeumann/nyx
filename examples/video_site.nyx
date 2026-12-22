@@ -1,0 +1,389 @@
+<application name="Reelhouse" version="1.0">
+
+    <!--
+        A small video site in ONE file: accounts, uploads (streamed to disk), playback with seeking
+        (Range requests), view counts and a live chat per video (WebSocket).
+
+        Run it:      python nyx.py examples/video_site.nyx
+        The videos are kept OUTSIDE the app, in ./video-data (or the folder in the environment
+        variable VIDEO_DATA), so nobody can fetch them by file name.
+    -->
+
+
+    <configuration>
+
+        <setting name="max_upload_megabytes" value="2048" />
+
+        <!-- Uses PostgreSQL when DATABASE_URL is set and reachable, otherwise the SQLite file. -->
+        <database postgres_url="${DATABASE_URL}" sqlite_file="reelhouse.db">
+
+            <table name="videos">
+                <column name="user_id"    type="big_number"              required="yes" />
+                <column name="username"   type="short_text" length="40"  required="yes" />
+                <column name="title"      type="short_text" length="200" required="yes" />
+                <column name="extension"  type="short_text" length="8"   required="yes" />
+                <column name="mime_type"  type="short_text" length="60"  required="yes" />
+                <column name="size"       type="big_number"              required="yes" />
+                <column name="views"      type="whole_number" default="0" required="yes" />
+                <column name="created"    type="timestamp" />
+            </table>
+
+        </database>
+
+    </configuration>
+
+
+    <shared_code>
+        VIDEO_FOLDER = os.environ.get("VIDEO_DATA", os.path.join(os.getcwd(), "video-data"))
+        os.makedirs(VIDEO_FOLDER, exist_ok=True)
+
+        ALLOWED_TYPES = {
+            "mp4":  "video/mp4",
+            "webm": "video/webm",
+            "ogv":  "video/ogg",
+            "mov":  "video/quicktime",
+            "mkv":  "video/x-matroska",
+        }
+
+
+        def video_path(video):
+            return os.path.join(VIDEO_FOLDER, "%d.%s" % (video.id, video.extension))
+
+
+        def number_from(text):
+            return int(text) if text.isdigit() else 0
+
+
+        def readable_size(size):
+            for unit in ("B", "KB", "MB", "GB"):
+                if size < 1024 or unit == "GB":
+                    return "%.0f B" % size if unit == "B" else "%.1f %s" % (size, unit)
+                size /= 1024
+    </shared_code>
+
+
+    <stylesheet>
+        body            { font: 15px/1.45 system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+        a               { color: #6cb6ff; }
+
+        header          { background: #1c1c1c; padding: 0.6em 1em; display: flex; gap: 1em; align-items: center; }
+        header .grow    { flex: 1; }
+        .logo           { font-weight: 700; color: #f5a623; text-decoration: none; font-size: 1.2em; }
+
+        main            { max-width: 60em; margin: 1em auto; padding: 0 1em; }
+
+        .grid           { display: grid; grid-template-columns: repeat(auto-fill, minmax(14em, 1fr)); gap: 1em; }
+        .card           { background: #1c1c1c; border-radius: 8px; padding: 0.8em; }
+        .meta           { color: #999; font-size: 0.85em; }
+
+        video           { width: 100%; background: black; border-radius: 8px; }
+
+        #chat           { background: #1c1c1c; border-radius: 8px; padding: 0.6em; height: 14em;
+                          overflow: auto; margin: 0.6em 0; }
+
+        form.box        { display: grid; gap: 0.5em; max-width: 28em; }
+        input, button   { font: inherit; padding: 0.4em; border-radius: 4px; border: 1px solid #444;
+                          background: #222; color: #eee; }
+        button.link     { border: 0; background: none; color: #6cb6ff; padding: 0; }
+        .error          { color: #ff6b6b; }
+    </stylesheet>
+
+
+    <script>
+        // Live chat: one WebSocket per viewer.  The server keeps no thread per
+        // connection, so thousands of viewers are fine.
+        var chatBox = document.getElementById("chat");
+
+        if (chatBox) {
+            var protocol = location.protocol === "https:" ? "wss://" : "ws://";
+            var socket = new WebSocket(protocol + location.host + "/chat/" + chatBox.dataset.video);
+
+            socket.onmessage = function (event) {
+                var message = JSON.parse(event.data);
+                var line = document.createElement("div");
+
+                line.textContent = (message.user ? message.user + ": " : "") + message.text;
+                chatBox.appendChild(line);
+                chatBox.scrollTop = chatBox.scrollHeight;
+            };
+
+            var chatForm = document.getElementById("chat-form");
+
+            if (chatForm) {
+                chatForm.onsubmit = function (event) {
+                    event.preventDefault();
+                    var input = document.getElementById("chat-text");
+
+                    if (input.value.trim()) { socket.send(input.value); }
+                    input.value = "";
+                };
+            }
+        }
+    </script>
+
+
+    <layout>
+        <!doctype html>
+        <html>
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title><show value="page_title or application_name" /></title>
+                <include_stylesheet />
+            </head>
+
+            <body>
+                <header>
+                    <a class="logo" href="/">Reelhouse</a>
+                    <a href="/upload">upload</a>
+                    <span class="grow"></span>
+
+                    <if condition="current_user">
+                        <show value="current_user.username" />
+                        <form method="post" action="/logout"><button class="link">log out</button></form>
+                    <otherwise />
+                        <a href="/login">log in</a>
+                        <a href="/register">sign up</a>
+                    </if>
+                </header>
+
+                <main>
+                    <show raw="page_content" />
+                </main>
+
+                <include_script />
+            </body>
+        </html>
+    </layout>
+
+
+    <page address="/" title="Reelhouse">
+
+        <logic>
+            videos = database.find_all("SELECT id, username, title, views, created FROM videos ORDER BY id DESC LIMIT 60")
+        </logic>
+
+        <content>
+            <h1>Videos</h1>
+
+            <div class="grid">
+                <repeat for="video" in="videos">
+                    <div class="card">
+                        <a href="/watch/<show value="video.id" />"><b><show value="video.title" /></b></a>
+                        <div class="meta"><show value="video.username" />, <show value="video.views" /> views</div>
+                    </div>
+                </repeat>
+            </div>
+
+            <if condition="not videos">
+                <p>No videos yet. <a href="/upload">Upload the first one.</a></p>
+            </if>
+        </content>
+
+    </page>
+
+
+    <page address="/upload" title="Upload" requires_login="yes">
+
+        <logic>
+            error_message = None
+
+            if request_method == "POST":
+                limit_requests("upload:%d" % current_user.id, 20, 3600)
+
+                video_file = uploaded_files.get("video")
+                title = form_fields.get("title", "").strip()[:200]
+                extension = video_file.safe_name.rsplit(".", 1)[-1].lower() if video_file else ""
+
+                if not video_file or not video_file.size:
+                    error_message = "Choose a video file"
+                elif extension not in ALLOWED_TYPES:
+                    error_message = "Allowed: " + ", ".join(sorted(ALLOWED_TYPES))
+                elif not title:
+                    error_message = "Give it a title"
+                else:
+                    video_id = database.insert_row(
+                        "videos", user_id=current_user.id, username=current_user.username, title=title,
+                        extension=extension, mime_type=ALLOWED_TYPES[extension], size=video_file.size,
+                        created=time.time())
+
+                    # Big uploads wait in a temporary file: saving moves it, nothing is copied through memory.
+                    video_file.save(os.path.join(VIDEO_FOLDER, "%d.%s" % (video_id, extension)))
+                    redirect_to("/watch/%d" % video_id)
+        </logic>
+
+        <content>
+            <h1>Upload a video</h1>
+
+            <if condition="error_message">
+                <p class="error"><show value="error_message" /></p>
+            </if>
+
+            <form class="box" method="post" enctype="multipart/form-data">
+                <input name="title" placeholder="Title" maxlength="200" required>
+                <input name="video" type="file" accept="video/*" required>
+                <button>Upload</button>
+            </form>
+
+            <p class="meta">Uploads are streamed to disk, not held in memory.</p>
+        </content>
+
+    </page>
+
+
+    <page address="/watch/{video_id}">
+
+        <logic>
+            video = database.find_one("SELECT * FROM videos WHERE id = ?", number_from(route_parameters["video_id"]))
+
+            if video is None:
+                stop_with_error(404)
+
+            page_title = video.title
+        </logic>
+
+        <content>
+            <h1><show value="video.title" /></h1>
+
+            <video controls preload="metadata" src="/video/<show value="video.id" />"></video>
+
+            <p class="meta">
+                by <show value="video.username" />, <show value="video.views" /> views, <show value="readable_size(video.size)" />
+            </p>
+
+            <h3>Live chat</h3>
+            <div id="chat" data-video="<show value="video.id" />"></div>
+
+            <if condition="current_user">
+                <form id="chat-form" class="box" style="grid-template-columns: 1fr auto">
+                    <input id="chat-text" autocomplete="off" maxlength="300" placeholder="Say something">
+                    <button>Send</button>
+                </form>
+            <otherwise />
+                <p><a href="/login">Log in</a> to chat.</p>
+            </if>
+        </content>
+
+    </page>
+
+
+    <action address="/video/{video_id}" methods="GET">
+
+        <logic>
+            video = database.find_one("SELECT * FROM videos WHERE id = ?", number_from(route_parameters["video_id"]))
+
+            if video is None:
+                stop_with_error(404)
+
+            # Count a view when playback starts (the first request, not every seek).
+            range_header = request.headers.get("range", "")
+            if not range_header or range_header.startswith("bytes=0-"):
+                database.change_rows("UPDATE videos SET views = views + 1 WHERE id = ?", video.id)
+
+            # This answers Range requests, so the player can jump around without downloading everything first.
+            respond_with_file(video_path(video), video.mime_type)
+        </logic>
+
+    </action>
+
+
+    <live_connection address="/chat/{video_id}">
+
+        <logic>
+            room = "chat:" + route_parameters["video_id"]
+
+            if not database.find_value("SELECT id FROM videos WHERE id = ?", number_from(route_parameters["video_id"])):
+                stop_with_error(404)
+        </logic>
+
+        <when_opened>
+            connection.subscribe(room)        # everything published to the room arrives here
+
+            if connection.user:
+                connection.send({"user": "", "text": "welcome, " + connection.user["username"]})
+            else:
+                connection.send({"user": "", "text": "welcome, you can read along"})
+        </when_opened>
+
+        <when_message_received>
+            # Only logged-in users may write.
+            if connection.user and isinstance(message, str):
+                limit_requests("chat:%d" % connection.user["id"], 20, 60)     # raises when exceeded: the message is dropped
+                publish_message(room, {"user": connection.user["username"], "text": message.strip()[:300]})
+        </when_message_received>
+
+    </live_connection>
+
+
+    <page address="/register" title="Sign up">
+
+        <logic>
+            error_message = None
+
+            if request_method == "POST":
+                try:
+                    accounts.register(form_fields.get("username"), form_fields.get("password"), form_fields.get("email") or None)
+                    accounts.log_in(form_fields["username"], form_fields["password"])
+                    redirect_to("/")
+                except ValueError as problem:
+                    error_message = str(problem)
+        </logic>
+
+        <content>
+            <h1>Sign up</h1>
+
+            <if condition="error_message">
+                <p class="error"><show value="error_message" /></p>
+            </if>
+
+            <form class="box" method="post">
+                <input name="username" placeholder="username" required minlength="3" maxlength="32">
+                <input name="password" type="password" placeholder="password (8+ characters)" required minlength="8">
+                <button>Create account</button>
+            </form>
+        </content>
+
+    </page>
+
+
+    <page address="/login" title="Log in">
+
+        <logic>
+            error_message = None
+            wanted = query_parameters.get("next") or form_fields.get("next") or "/"
+            next_address = wanted if wanted.startswith("/") and not wanted.startswith("//") else "/"
+
+            if request_method == "POST":
+                if accounts.log_in(form_fields.get("username"), form_fields.get("password")):
+                    redirect_to(next_address)
+                error_message = "Wrong username or password"
+        </logic>
+
+        <content>
+            <h1>Log in</h1>
+
+            <if condition="error_message">
+                <p class="error"><show value="error_message" /></p>
+            </if>
+
+            <form class="box" method="post">
+                <input type="hidden" name="next" value="<show value="next_address" />">
+                <input name="username" placeholder="username" required>
+                <input name="password" type="password" placeholder="password" required>
+                <button>Log in</button>
+            </form>
+        </content>
+
+    </page>
+
+
+    <action address="/logout" methods="POST">
+
+        <logic>
+            accounts.log_out()
+            redirect_to("/")
+        </logic>
+
+    </action>
+
+</application>

@@ -26,13 +26,13 @@ A page is Python on top (between --- lines) and HTML below:
 
 `{{ x }}` prints x HTML-escaped; `{{ x | safe }}` prints it as it is.  See the README for everything a page can use.
 """
-import argparse, asyncio, base64, concurrent.futures, gzip, hashlib, hmac, http, io, json, mimetypes, os, re, secrets
-import shutil, signal, socket, sqlite3, ssl, struct, sys, tempfile, threading, time, traceback
+import argparse, asyncio, atexit, contextlib, base64, collections, concurrent.futures, zlib, gzip, hashlib, hmac, http, io, json, mimetypes, os, re, secrets
+import bisect, shutil, signal, socket, sqlite3, ssl, struct, sys, tempfile, textwrap, threading, time, traceback
 from email.utils import formatdate
-from html import escape as _escape
+from html import escape as _escape, unescape as _unescape
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 
 # ── output ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -126,9 +126,11 @@ def _split_filters(expr):
     return [p.strip() for p in parts]
 
 
-def compile_template(src, path="<template>"):
+def compile_template(src, path="<template>", offset=0, logic=None, logic_line=1):
     """-> (code object, line map).  The part between the --- lines is copied as it is, the rest becomes _w('text')
-    and _w(_e(value)) calls; {% if %} {% for %} ... {% end %} become Python blocks."""
+    and _w(_e(value)) calls; {% if %} {% for %} ... {% end %} become Python blocks.
+    offset: add this to every line number (the text sits further down in a bigger file).  logic: Python code that runs
+    first (instead of a --- section), its first line is line `logic_line` of the file."""
     src = src.replace("\r\n", "\n")
     out, lmap, cur, opened = [], [], 0, False
 
@@ -143,7 +145,7 @@ def compile_template(src, path="<template>"):
         raise TemplateError("%s:%d: %s" % (path, line, msg))
 
     def line_of(pos):
-        return src.count("\n", 0, pos) + 1
+        return src.count("\n", 0, pos) + 1 + offset
 
     pos = 0
     front = _FRONT.match(src)
@@ -151,6 +153,10 @@ def compile_template(src, path="<template>"):
         out = [""] + front.group(1).split("\n")
         lmap = list(range(1, len(out) + 1))
         pos = front.end()
+    elif logic is not None:
+        if isinstance(logic, str):
+            logic = [(t, logic_line + i) for i, t in enumerate(logic.split("\n"))]
+        out, lmap = [t for t, _ in logic], [n for _, n in logic]
     for m in _TAG.finditer(src, pos):
         start, end, line = m.start(), m.end(), line_of(m.start())
         block = m.group(2) is not None or m.group(0).startswith("{#")
@@ -203,7 +209,7 @@ def compile_template(src, path="<template>"):
     if pos < len(src):
         put("_w(%r)" % src[pos:], line_of(pos))
     if cur:
-        fail("missing {% end %}: a block is still open at the end of the file", src.count("\n") + 1)
+        fail("missing {% end %}: a block is still open at the end of the file", src.count("\n") + 1 + offset)
     if not out:
         out, lmap = ["pass"], [1]
     try:
@@ -360,13 +366,13 @@ def _multipart(f, ctype, to_disk, temps):
 class Request:
     """.method .path .query .form .files .params .cookies .headers .body .json .ip .https .host  (+ .getlist(name))"""
     __slots__ = ("method", "target", "path", "query_string", "headers", "body", "bodyfile", "ip", "https", "params",
-                 "host", "query", "cookies", "_q", "_f", "_files", "_parsed", "_json", "_temps")
+                 "host", "query", "cookies", "_q", "_f", "_files", "_parsed", "_json", "_temps", "route")
 
     def __init__(self, method, target, headers, body, ip, https, bodyfile=None):
         self.method, self.target, self.headers, self.body, self.ip, self.https = method, target, headers, body, ip, https
         self.bodyfile, self._temps = bodyfile, [bodyfile] if bodyfile else []
         path, _, self.query_string = target.partition("?")
-        self.path, self.params, self._json = unquote(path), {}, None
+        self.path, self.params, self._json, self.route = unquote(path), {}, None, None
         self.host = headers.get("host", "")
         self._q = parse_qs(self.query_string, keep_blank_values=True)
         self._f, self._files, self._parsed = {}, {}, False
@@ -454,6 +460,17 @@ class Session(dict):
         return json.dumps(self, separators=(",", ":"), sort_keys=True)
 
 
+class Row(dict):
+    """A database row: row["title"] or, more readable, row.title"""
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
 # ── database: sqlite (default) or PostgreSQL ────────────────────────────────────────────────────────────────────
 _QMARK = {}
 
@@ -488,6 +505,49 @@ class DB:
         self.path = url[7:] if url.startswith("sqlite:") and not url.startswith("sqlite:///") else url[10:] if url.startswith("sqlite:///") else url
         self.pk = "BIGSERIAL PRIMARY KEY" if self.kind == "pg" else "INTEGER PRIMARY KEY"   # for CREATE TABLE
         self._mod = None
+        self.queries, self.query_seconds, self.slow_queries, self.errors = 0, 0.0, 0, 0     # for the runtime metrics
+        self.fallback_reason = None                     # set when PostgreSQL was wanted but SQLite is used
+        self.declared = {}                              # tables declared in the app file: name -> {column: type}
+        self._tables = {}
+
+    @property
+    def description(self):
+        """Where the data lives, without any password."""
+        if self.kind == "pg":
+            u = urlsplit(self.url)
+            return "PostgreSQL %s%s%s" % (u.hostname or "localhost", ":%d" % u.port if u.port else "", u.path)
+        return "SQLite file " + self.path
+
+    @contextlib.contextmanager
+    def schema_lock(self):
+        """One process at a time creates tables (PostgreSQL cannot create the same table twice at the same moment)."""
+        if self.kind != "pg":
+            yield
+            return
+        self.value("SELECT pg_advisory_lock(7357001)")          # session lock: kept by this thread's connection
+        try:
+            yield
+        finally:
+            self.value("SELECT pg_advisory_unlock(7357001)")
+
+    def close_connection(self):
+        """Close this thread's connection (before a fork, so children never share a socket)."""
+        c = getattr(self._local, "c", None)
+        self._local.c = None
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def table(self, name):
+        """database.table("notes") or database["notes"] -> a Table with find / get / add / update / remove / count."""
+        t = self._tables.get(name)
+        if t is None:
+            t = self._tables[name] = Table(self, name)
+        return t
+
+    __getitem__ = table
 
     def conn(self):
         c = getattr(self._local, "c", None)
@@ -511,20 +571,34 @@ class DB:
             import psycopg
             from psycopg.rows import dict_row
             self._mod = psycopg
-            return psycopg.connect(self.url, autocommit=True, row_factory=dict_row)
+            return psycopg.connect(self.url, autocommit=True, row_factory=dict_row, connect_timeout=8)
         except ImportError:
             pass
         try:
             import psycopg2, psycopg2.extras
             self._mod = psycopg2
-            c = psycopg2.connect(self.url, cursor_factory=psycopg2.extras.RealDictCursor)
+            c = psycopg2.connect(self.url, cursor_factory=psycopg2.extras.RealDictCursor, connect_timeout=8)
             c.autocommit = True
             return c
         except ImportError:
             raise RuntimeError('PostgreSQL needs a driver:  pip install "psycopg[binary]"  (nython can install it on demand)') from None
 
     def _exec(self, sql, args):
-        """-> a cursor with the results."""
+        """-> a cursor with the results.  Counts queries and their time for the runtime metrics."""
+        t0 = time.perf_counter()
+        try:
+            return self._exec_now(sql, args)
+        except Exception:
+            self.errors += 1
+            raise
+        finally:
+            took = time.perf_counter() - t0
+            self.queries += 1
+            self.query_seconds += took
+            if took > 0.25:
+                self.slow_queries += 1
+
+    def _exec_now(self, sql, args):
         for attempt in (0, 1):
             c = self.conn()
             try:
@@ -544,11 +618,11 @@ class DB:
                 self._local.c = None
 
     def query(self, sql, *args):
-        return [dict(r) for r in self._exec(sql, args).fetchall()]
+        return [Row(r) for r in self._exec(sql, args).fetchall()]
 
     def one(self, sql, *args):
         r = self._exec(sql, args).fetchone()
-        return dict(r) if r else None
+        return Row(r) if r else None
 
     def value(self, sql, *args):
         r = self._exec(sql, args).fetchone()
@@ -595,6 +669,170 @@ class DB:
         return _T()
 
 
+_COLUMN_TYPES = {                                   # the words used in the app file -> SQL that works on both databases
+    "text": "TEXT", "short_text": "VARCHAR(%(length)s)", "whole_number": "INTEGER", "big_number": "BIGINT",
+    "decimal": "DOUBLE PRECISION", "yes_no": "BOOLEAN", "timestamp": "DOUBLE PRECISION"}   # timestamp = seconds since 1970
+_NAME = re.compile(r"[A-Za-z_]\w*$")
+
+
+def _sql_default(kind, text):
+    if kind == "yes_no":
+        if text.lower() not in ("yes", "no", "true", "false"):
+            raise ValueError('default for a yes_no column is "yes" or "no", not %r' % text)
+        return "TRUE" if text.lower() in ("yes", "true") else "FALSE"
+    if kind in ("whole_number", "big_number", "decimal", "timestamp"):
+        float(text)
+        return text
+    return "'%s'" % text.replace("'", "''")
+
+
+def _declare(db, tables, say=None):
+    """Create the declared tables and add columns that are new.  Never deletes or changes anything that exists."""
+    for t in tables:
+        name = t["name"]
+        lines, known = ["id %s" % db.pk], {"id": "id"}
+        for c in t["columns"]:
+            lines.append(_column_sql(db, name, c, new_table=True))
+            known[c["name"]] = c["type"]
+        db.script("CREATE TABLE IF NOT EXISTS %s (\n    %s\n)" % (name, ",\n    ".join(lines)))
+        if db.kind == "sqlite":
+            have = {r["name"] for r in db.query("PRAGMA table_info(%s)" % name)}
+        else:
+            have = {r["column_name"] for r in db.query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = ? AND table_schema = current_schema()", name)}
+        for c in t["columns"]:
+            if c["name"] not in have:
+                db.script("ALTER TABLE %s ADD COLUMN %s" % (name, _column_sql(db, name, c, new_table=False)))
+                if say:
+                    say("nyx: added the new column %s.%s to the existing table" % (name, c["name"]))
+        for ix in t["indexes"]:
+            cols = [x.strip() for x in ix["columns"].split(",") if x.strip()]
+            bad = [x for x in cols if x not in known]
+            if not cols or bad:
+                raise ValueError("table %s: the index uses unknown columns %s" % (name, ", ".join(bad) or "(none)"))
+            db.script("CREATE %sINDEX IF NOT EXISTS %s_%s ON %s (%s)" % (
+                "UNIQUE " if ix.get("unique") == "yes" else "", name, "_".join(cols), name, ", ".join(cols)))
+        db.declared[name] = known
+
+
+def _column_sql(db, table, c, new_table):
+    if not _NAME.match(c["name"]) or c["name"] == "id":
+        raise ValueError('table %s: bad column name %r (letters, digits, _ ; "id" is added for you)' % (table, c["name"]))
+    if c["type"] not in _COLUMN_TYPES:
+        raise ValueError("table %s, column %s: type %r is not one of: %s" % (table, c["name"], c["type"], ", ".join(_COLUMN_TYPES)))
+    sql = "%s %s" % (c["name"], _COLUMN_TYPES[c["type"]] % {"length": c.get("length") or "255"})
+    if c.get("default") is not None:
+        sql += " DEFAULT " + _sql_default(c["type"], c["default"])
+    if c.get("required") == "yes" and (new_table or c.get("default") is not None):   # a new column can't be NOT NULL without a default
+        sql += " NOT NULL"
+    if c.get("unique") == "yes" and new_table:
+        sql += " UNIQUE"
+    return sql
+
+
+_ORDER = re.compile(r"[A-Za-z_]\w*(?:\s+(?:asc|desc))?(?:\s*,\s*[A-Za-z_]\w*(?:\s+(?:asc|desc))?)*$", re.I)
+
+
+class Table:
+    """One table, without writing SQL:
+        notes = database["notes"]                       (or database.table("notes"))
+        notes.add(text="Hello")                          -> the new id
+        notes.find(author="ann", order_by="id DESC", limit=20)   -> list of rows
+        notes.find_one(author="ann")   notes.get(7)   notes.count(author="ann")   notes.exists(author="ann")
+        notes.update(7, text="Changed")   notes.remove(7)
+    Column names are checked, values are always passed safely."""
+    def __init__(self, db, name):
+        if not _NAME.match(name):
+            raise ValueError("bad table name %r" % name)
+        self.db, self.name = db, name
+
+    def _columns(self, names):
+        known = self.db.declared.get(self.name)
+        for n in names:
+            if not _NAME.match(n):
+                raise ValueError("bad column name %r" % n)
+            if known is not None and n not in known:
+                raise ValueError("table %s has no column %r (it has: %s)" % (self.name, n, ", ".join(known)))
+
+    def _where(self, where):
+        self._columns(where)
+        parts, args = [], []
+        for k, v in where.items():
+            if v is None:
+                parts.append("%s IS NULL" % k)
+            else:
+                parts.append("%s = ?" % k)
+                args.append(v)
+        return (" WHERE " + " AND ".join(parts)) if parts else "", args
+
+    def find(self, order_by=None, limit=None, offset=None, **where):
+        sql, args = self._where(where)
+        if order_by:
+            if not _ORDER.match(order_by):
+                raise ValueError('order_by looks like "created DESC" or "name, id DESC"')
+            self._columns([part.split()[0] for part in order_by.split(",")])
+            sql += " ORDER BY " + order_by
+        if limit is not None:
+            sql += " LIMIT %d" % int(limit)
+        if offset:
+            sql += " OFFSET %d" % int(offset)
+        return self.db.query("SELECT * FROM %s%s" % (self.name, sql), *args)
+
+    def find_one(self, order_by=None, **where):
+        rows = self.find(order_by=order_by, limit=1, **where)
+        return rows[0] if rows else None
+
+    def get(self, id):
+        return self.find_one(id=id)
+
+    def count(self, **where):
+        sql, args = self._where(where)
+        return self.db.value("SELECT COUNT(*) FROM %s%s" % (self.name, sql), *args)
+
+    def exists(self, **where):
+        return self.find_one(**where) is not None
+
+    def add(self, **columns):
+        self._columns(columns)
+        return self.db.insert(self.name, **columns)
+
+    def update(self, id, **columns):
+        self._columns(columns)
+        if not columns:
+            raise ValueError("update() needs at least one column to change")
+        return self.db.run("UPDATE %s SET %s WHERE id = ?" % (self.name, ", ".join("%s = ?" % k for k in columns)), *columns.values(), id) > 0
+
+    def remove(self, id):
+        return self.db.run("DELETE FROM %s WHERE id = ?" % self.name, id) > 0
+
+
+def open_database(url=None, sqlite_file="app.db", require_postgres=False, say=None):
+    """Use PostgreSQL when it is wanted and reachable, otherwise a SQLite file.  `url` may also be a SQLite file name."""
+    say = say or (lambda text: print(text, file=sys.stderr, flush=True))
+    reason = None
+    if url and url.startswith(("postgres://", "postgresql://")):
+        pg = DB(url)
+        try:
+            pg.value("SELECT 1")
+            pg.close_connection()                       # no connection may cross a fork
+            return pg
+        except Exception as ex:
+            if require_postgres:
+                raise
+            reason = "%s: %s" % (pg.description, str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__)
+            say("nyx: PostgreSQL is not available (%s)\nnyx: using the SQLite file %s instead" % (reason, sqlite_file))
+    elif url:
+        return DB(url)
+    db = DB(sqlite_file)
+    db.fallback_reason = reason
+    return db
+
+
+# the same methods with longer names, for people who like to read code aloud
+DB.find_all, DB.find_one, DB.find_value = DB.query, DB.one, DB.value
+DB.insert_row, DB.change_rows, DB.run_script, DB.in_transaction = DB.insert, DB.run, DB.script, DB.transaction
+
+
 class Cache:
     """cache.get(key), cache.set(key, value, ttl=60), cache.delete(key), cache.remember(key, ttl, fn).
     Values are JSON.  Lives in the database, so all workers (and servers, with PostgreSQL) share it."""
@@ -604,7 +842,11 @@ class Cache:
     def get(self, key, default=None):
         self.site.tables()
         row = self.site.db.one("SELECT v FROM nyx_cache WHERE k = ? AND exp > ?", key[:190], time.time())
-        return json.loads(row["v"]) if row else default
+        if row:
+            self.site.metrics.cache_hits += 1
+        else:
+            self.site.metrics.cache_misses += 1
+        return json.loads(row["v"], object_hook=Row) if row else default
 
     def set(self, key, value, ttl=60):
         self.site.tables()
@@ -622,10 +864,406 @@ class Cache:
     def remember(self, key, ttl, fn):
         """The cached value, or fn() stored for ttl seconds."""
         hit = self.get(key, _MISSING)
-        return self.set(key, fn(), ttl) if hit is _MISSING else hit
+        if hit is _MISSING:
+            hit = json.loads(json.dumps(self.set(key, fn(), ttl), default=str), object_hook=Row)   # same shape as a cache hit
+        return hit
 
 
 _MISSING = object()
+
+
+# ── runtime metrics ─────────────────────────────────────────────────────────────────────────────────────────────
+class Metrics:
+    """Counters about this process: requests, errors, latency, database, event loop, memory...
+
+    It costs almost nothing per request: record() runs on the event loop (so no locks are needed) and only adds to a
+    few numbers: about 2 microseconds.  Everything that takes real work (memory, CPU, percentiles) is worked out only
+    when somebody asks.  In the web app:   runtime_metrics.current()   .history(60)   .routes()   .health()   .cluster()"""
+    LATENCY_BUCKETS_MS = (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000)
+    SECONDS_KEPT = 300
+
+    def __init__(self, site):
+        self.site = site
+        self.started, self.pid, self.host = time.time(), os.getpid(), socket.gethostname()
+        n = len(self.LATENCY_BUCKETS_MS) + 1
+        self.requests = 0
+        self.by_status = [0] * 6                            # index = first digit of the status code
+        self.by_method = {}
+        self.in_flight = self.connections = self.connections_total = 0
+        self.streams = {"sse": 0, "websocket": 0, "file": 0, "stream": 0}
+        self.bytes_in = self.bytes_out = 0
+        self.latency_total = self.latency_max = 0.0
+        self.histogram = [0] * n                            # since start
+        self.window, self.window_old, self.window_started = [0] * n, [0] * n, time.time()   # the last 30-60 seconds
+        self.routes = {}                                    # route -> [requests, seconds, errors, slowest seconds]
+        self.second = int(time.time())
+        size = self.SECONDS_KEPT
+        self.ring_requests, self.ring_errors, self.ring_milliseconds = [0] * size, [0] * size, [0.0] * size
+        self.lag_samples = collections.deque(maxlen=60)     # event loop delay in ms, one per second
+        self.cpu_samples = collections.deque(maxlen=30)     # (wall time, cpu time)
+        self.cache_hits = self.cache_misses = 0
+        self._published = 0.0
+
+    # -- the hot path -------------------------------------------------------------------------------------------
+    def record(self, method, status, seconds, route, bytes_in, bytes_out):
+        self.requests += 1
+        self.by_status[status // 100 if 100 <= status < 600 else 0] += 1
+        self.by_method[method] = self.by_method.get(method, 0) + 1
+        self.bytes_in += bytes_in
+        self.bytes_out += bytes_out
+        self.latency_total += seconds
+        if seconds > self.latency_max:
+            self.latency_max = seconds
+        ms = seconds * 1000.0
+        bucket = bisect.bisect_left(self.LATENCY_BUCKETS_MS, ms)
+        self.histogram[bucket] += 1
+        now = time.time()
+        if now - self.window_started >= 30:
+            self.window_old, self.window, self.window_started = self.window, [0] * len(self.window), now
+        self.window[bucket] += 1
+        second = int(now)
+        if second != self.second:
+            self._next_second(second)
+        i = second % self.SECONDS_KEPT
+        self.ring_requests[i] += 1
+        self.ring_milliseconds[i] += ms
+        if status >= 500:
+            self.ring_errors[i] += 1
+        r = self.routes.get(route)
+        if r is None:
+            r = self.routes.get("(other)") if len(self.routes) >= 300 else self.routes.setdefault(route or "(none)", [0, 0.0, 0, 0.0])
+            if r is None:
+                r = self.routes["(other)"] = [0, 0.0, 0, 0.0]
+        r[0] += 1
+        r[1] += seconds
+        if status >= 500:
+            r[2] += 1
+        if seconds > r[3]:
+            r[3] = seconds
+
+    def _next_second(self, second):
+        gap = min(second - self.second, self.SECONDS_KEPT)          # seconds without any request are zeros
+        for s in range(second - gap + 1, second + 1):
+            i = s % self.SECONDS_KEPT
+            self.ring_requests[i] = self.ring_errors[i] = 0
+            self.ring_milliseconds[i] = 0.0
+        self.second = second
+
+    # -- the loop task: event loop delay and CPU, once per second ---------------------------------------------------
+    async def watch(self, interval=1.0):
+        loop = asyncio.get_running_loop()
+        while True:
+            due = loop.time() + interval
+            await asyncio.sleep(interval)
+            self.lag_samples.append(max(0.0, (loop.time() - due) * 1000.0))
+            self.cpu_samples.append((time.time(), time.process_time()))
+
+    # -- asked for: the numbers -----------------------------------------------------------------------------------
+    def _percentile(self, histogram, share):
+        total = sum(histogram)
+        if not total:
+            return 0.0
+        need, seen = total * share, 0
+        for i, count in enumerate(histogram):
+            seen += count
+            if seen >= need:
+                top = self.LATENCY_BUCKETS_MS[i] if i < len(self.LATENCY_BUCKETS_MS) else self.LATENCY_BUCKETS_MS[-1] * 2
+                return float(top)                                   # the upper edge of the bucket: "at most this many ms"
+        return float(self.LATENCY_BUCKETS_MS[-1])
+
+    def _last_seconds(self, seconds):
+        """Per-second requests, errors, average ms for the last full `seconds` seconds, oldest first."""
+        now = int(time.time())
+        if now != self.second:
+            self._next_second(now)
+        seconds = max(1, min(seconds, self.SECONDS_KEPT - 1))
+        out_req, out_err, out_ms = [], [], []
+        for s in range(now - seconds, now):                         # the running second is left out
+            i = s % self.SECONDS_KEPT
+            out_req.append(self.ring_requests[i])
+            out_err.append(self.ring_errors[i])
+            out_ms.append(round(self.ring_milliseconds[i] / self.ring_requests[i], 2) if self.ring_requests[i] else 0.0)
+        return out_req, out_err, out_ms
+
+    def history(self, seconds=60):
+        """-> {"requests": [...], "errors": [...], "average_ms": [...]}  one entry per second, oldest first."""
+        req, err, ms = self._last_seconds(seconds)
+        return {"seconds": len(req), "requests": req, "errors": err, "average_ms": ms}
+
+    def requests_per_second(self, window=10):
+        req, _, _ = self._last_seconds(max(1, min(window, int(time.time() - self.started))))
+        return round(sum(req) / len(req), 2)
+
+    def routes_table(self, top=20):
+        rows = [{"route": k, "requests": v[0], "average_ms": round(v[1] / v[0] * 1000, 2) if v[0] else 0.0,
+                 "slowest_ms": round(v[3] * 1000, 2), "errors": v[2]} for k, v in self.routes.items()]
+        return sorted(rows, key=lambda r: -r["requests"])[:top]
+
+    def system(self):
+        """Memory, CPU, descriptors, load, disk: what the operating system says about this process."""
+        info = {"pid": self.pid, "host": self.host, "python": sys.version.split()[0], "threads": threading.active_count(),
+                "cpu_seconds": round(time.process_time(), 2), "memory_bytes": _memory_bytes()}
+        if len(self.cpu_samples) >= 2:
+            (w0, c0), (w1, c1) = self.cpu_samples[0], self.cpu_samples[-1]
+            info["cpu_percent"] = round(100.0 * (c1 - c0) / (w1 - w0), 1) if w1 > w0 else 0.0
+        else:
+            info["cpu_percent"] = None
+        try:
+            info["open_files"] = len(os.listdir("/proc/self/fd"))
+        except OSError:
+            info["open_files"] = None
+        try:
+            info["load_average"] = [round(x, 2) for x in os.getloadavg()]
+        except (AttributeError, OSError):
+            info["load_average"] = None
+        try:
+            disk = shutil.disk_usage(os.getcwd())
+            info["disk_free_bytes"], info["disk_free_percent"] = disk.free, round(100.0 * disk.free / disk.total, 1)
+        except OSError:
+            info["disk_free_bytes"] = info["disk_free_percent"] = None
+        return info
+
+    def current(self):
+        """Everything, as plain numbers (a dict you can send as JSON)."""
+        site, db = self.site, self.site.db
+        up = time.time() - self.started
+        n = max(1, self.requests)
+        recent = [a + b for a, b in zip(self.window, self.window_old)]
+        req60, err60, _ = self._last_seconds(60)
+        pool = getattr(getattr(site, "server", None), "pool", None)
+        lags = list(self.lag_samples)
+        ping = None
+        try:
+            t0 = time.perf_counter()
+            db.value("SELECT 1")
+            ping = round((time.perf_counter() - t0) * 1000, 2)
+            ping_ok = True
+        except Exception:
+            ping_ok = False
+        jobs = {"pending": None, "failed": None}
+        try:
+            if site.has_jobs():
+                site.tables()
+                jobs = {"pending": db.value("SELECT COUNT(*) FROM nyx_jobs WHERE status IN ('new', 'running')"),
+                        "failed": db.value("SELECT COUNT(*) FROM nyx_jobs WHERE status = 'failed'")}
+        except Exception:
+            pass
+        lookups = self.cache_hits + self.cache_misses
+        data = {
+            "time": time.time(), "uptime_seconds": round(up, 1),
+            "http": {
+                "requests_total": self.requests, "requests_per_second": self.requests_per_second(10),
+                "requests_per_second_average": round(self.requests / up, 2) if up > 0 else 0.0,
+                "in_flight": self.in_flight, "connections": self.connections, "connections_total": self.connections_total,
+                "status": {"1xx": self.by_status[1], "2xx": self.by_status[2], "3xx": self.by_status[3],
+                           "4xx": self.by_status[4], "5xx": self.by_status[5]},
+                "errors_last_minute": sum(err60), "requests_last_minute": sum(req60),
+                "methods": dict(self.by_method),
+                "latency_ms": {"average": round(self.latency_total / n * 1000, 2) if self.requests else 0.0,
+                               "p50": self._percentile(recent, 0.50), "p95": self._percentile(recent, 0.95),
+                               "p99": self._percentile(recent, 0.99), "slowest": round(self.latency_max * 1000, 2)},
+                "request_body_bytes": self.bytes_in, "response_body_bytes": self.bytes_out},
+            "streams": dict(self.streams),
+            "event_loop": {"delay_ms": round(lags[-1], 2) if lags else 0.0, "slowest_delay_ms_last_minute": round(max(lags), 2) if lags else 0.0},
+            "threads": {"page_threads": getattr(pool, "_max_workers", 0),
+                        "waiting_requests": pool._work_queue.qsize() if pool is not None else 0},
+            "database": {"kind": "postgresql" if db.kind == "pg" else "sqlite", "where": db.description,
+                         "fallback_reason": db.fallback_reason, "reachable": ping_ok, "ping_ms": ping,
+                         "queries_total": db.queries, "average_query_ms": round(db.query_seconds / db.queries * 1000, 3) if db.queries else 0.0,
+                         "slow_queries": db.slow_queries, "query_errors": db.errors},
+            "cache": {"hits": self.cache_hits, "misses": self.cache_misses,
+                      "hit_rate": round(self.cache_hits / lookups, 3) if lookups else None},
+            "jobs": jobs,
+            "system": self.system(),
+            "routes": self.routes_table(),
+        }
+        data["health"] = self._health(data)
+        return data
+
+    def _health(self, d):
+        reasons, failing = [], False
+        db = d["database"]
+        if not db["reachable"]:
+            reasons.append("the database does not answer")
+            failing = True
+        if db["fallback_reason"]:
+            reasons.append("PostgreSQL was wanted but is not available: running on SQLite (%s)" % db["fallback_reason"])
+        if db["ping_ms"] and db["ping_ms"] > 250:
+            reasons.append("the database is slow (%.0f ms for SELECT 1)" % db["ping_ms"])
+        if d["event_loop"]["slowest_delay_ms_last_minute"] > 250:
+            reasons.append("the event loop was blocked for %.0f ms (a page does slow work on the loop: use more --threads)" % d["event_loop"]["slowest_delay_ms_last_minute"])
+        http = d["http"]
+        if http["requests_last_minute"] >= 20 and http["errors_last_minute"] / http["requests_last_minute"] > 0.05:
+            reasons.append("more than 5%% of the requests in the last minute failed with 5xx (%d of %d)" % (http["errors_last_minute"], http["requests_last_minute"]))
+        pages = d["threads"]
+        if pages["page_threads"] and pages["waiting_requests"] > 2 * pages["page_threads"]:
+            reasons.append("%d requests are waiting for a free page thread" % pages["waiting_requests"])
+        if http["latency_ms"]["p95"] > 2500:
+            reasons.append("slow pages: p95 latency is above 2.5 seconds")
+        free = d["system"]["disk_free_percent"]
+        if free is not None and free < 5:
+            reasons.append("the disk is almost full (%.1f%% free)" % free)
+        if d["jobs"]["failed"]:
+            reasons.append("%d background jobs failed for good" % d["jobs"]["failed"])
+        return {"status": "failing" if failing else "degraded" if reasons else "ok", "reasons": reasons}
+
+    # -- several workers / servers ---------------------------------------------------------------------------------
+    def publish(self):
+        """Store this process's numbers in the database (every few seconds, only when workers share a bus)."""
+        db = self.site.db
+        data = self.current()
+        data["_histogram"] = [a + b for a, b in zip(self.window, self.window_old)]
+        key = "%s:%d" % (self.host, self.pid)
+        db.run("DELETE FROM nyx_metrics WHERE ts < ?", time.time() - 60)
+        text = json.dumps(data, default=str)
+        if not db.run("UPDATE nyx_metrics SET ts = ?, data = ? WHERE id = ?", time.time(), text, key):
+            try:
+                db.run("INSERT INTO nyx_metrics (id, ts, data) VALUES (?, ?, ?)", key, time.time(), text)
+            except Exception:
+                db.run("UPDATE nyx_metrics SET ts = ?, data = ? WHERE id = ?", time.time(), text, key)
+
+    def cluster(self):
+        """All live workers (and servers, with PostgreSQL) added together.  Without a bus: just this process."""
+        me = self.current()
+        rows = []
+        try:
+            rows = [json.loads(r["data"]) for r in self.site.db.query("SELECT data FROM nyx_metrics WHERE ts > ? ORDER BY id", time.time() - 20)]
+        except Exception:
+            pass
+        mine = "%s:%d" % (self.host, self.pid)
+        rows = [r for r in rows if "%s:%d" % (r["system"]["host"], r["system"]["pid"]) != mine] + [me]
+        merged = [0] * (len(self.LATENCY_BUCKETS_MS) + 1)
+        for r in rows:
+            for i, v in enumerate(r.get("_histogram") or ([a + b for a, b in zip(self.window, self.window_old)] if r is me else [])):
+                merged[i] += v
+        add = lambda path: sum(_dig(r, path) or 0 for r in rows)
+        status = {k: sum(r["http"]["status"][k] for r in rows) for k in ("1xx", "2xx", "3xx", "4xx", "5xx")}
+        health = ["ok", "degraded", "failing"]
+        worst = max(health.index(r["health"]["status"]) for r in rows)
+        return {"processes": len(rows),
+                "requests_total": add("http.requests_total"), "requests_per_second": round(add("http.requests_per_second"), 2),
+                "in_flight": add("http.in_flight"), "connections": add("http.connections"), "status": status,
+                "streams": {k: sum(r["streams"][k] for r in rows) for k in self.streams},
+                "latency_ms": {"p50": self._percentile(merged, 0.5), "p95": self._percentile(merged, 0.95), "p99": self._percentile(merged, 0.99)},
+                "memory_bytes": sum(r["system"]["memory_bytes"] or 0 for r in rows),
+                "health": {"status": health[worst], "reasons": [x for r in rows for x in r["health"]["reasons"]]},
+                "per_process": [{"host": r["system"]["host"], "pid": r["system"]["pid"], "uptime_seconds": r["uptime_seconds"],
+                                 "requests_per_second": r["http"]["requests_per_second"], "memory_bytes": r["system"]["memory_bytes"],
+                                 "cpu_percent": r["system"]["cpu_percent"], "health": r["health"]["status"]} for r in rows]}
+
+    def prometheus(self):
+        """The numbers in the text format of Prometheus / Grafana Agent / VictoriaMetrics."""
+        d = self.current()
+        out, seen = [], set()
+
+        def put(name, value, help_text, kind="gauge", labels=""):
+            if value is None:
+                return
+            if name not in seen:
+                seen.add(name)
+                out.append("# HELP nyx_%s %s\n# TYPE nyx_%s %s" % (name, help_text, name, kind))
+            out.append("nyx_%s%s %s" % (name, labels, value))
+        h, s, db = d["http"], d["system"], d["database"]
+        put("http_requests_total", h["requests_total"], "Requests answered", "counter")
+        for k, v in h["status"].items():
+            put("http_responses_total", v, "Responses by status class", "counter", '{class="%s"}' % k)
+        put("http_requests_per_second", h["requests_per_second"], "Requests per second, last 10 seconds")
+        put("http_requests_in_flight", h["in_flight"], "Requests being handled right now")
+        put("http_connections", h["connections"], "Open connections")
+        for k in ("average", "p50", "p95", "p99", "slowest"):
+            put("http_latency_milliseconds", h["latency_ms"][k], "Request latency", "gauge", '{measure="%s"}' % k)
+        for k, v in d["streams"].items():
+            put("open_streams", v, "Open long-lived responses", "gauge", '{kind="%s"}' % k)
+        put("event_loop_delay_milliseconds", d["event_loop"]["delay_ms"], "How late the event loop woke up")
+        put("page_threads_waiting", d["threads"]["waiting_requests"], "Requests waiting for a page thread")
+        put("database_queries_total", db["queries_total"], "Database queries", "counter")
+        put("database_slow_queries_total", db["slow_queries"], "Queries slower than 250 ms", "counter")
+        put("database_query_errors_total", db["query_errors"], "Failed queries", "counter")
+        put("database_ping_milliseconds", db["ping_ms"], "Time for SELECT 1")
+        put("database_reachable", 1 if db["reachable"] else 0, "1 when the database answers")
+        put("process_memory_bytes", s["memory_bytes"], "Resident memory")
+        put("process_cpu_percent", s["cpu_percent"], "CPU use, last 30 seconds")
+        put("process_open_files", s["open_files"], "Open file descriptors")
+        put("process_threads", s["threads"], "Threads")
+        put("process_uptime_seconds", d["uptime_seconds"], "Seconds since start", "counter")
+        put("health", {"ok": 0, "degraded": 1, "failing": 2}[d["health"]["status"]], "0 ok, 1 degraded, 2 failing")
+        return "\n".join(x for x in out if x) + "\n"
+
+
+def _dig(d, path):
+    for part in path.split("."):
+        d = d[part]
+    return d
+
+
+def _memory_bytes():
+    """Resident memory of this process, or None."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError, IndexError):
+        pass
+    try:
+        import resource                                     # macOS / BSD: the peak, which is the best the standard library knows
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak if sys.platform == "darwin" else peak * 1024
+    except (ImportError, OSError):
+        pass
+    try:                                                    # Windows
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t)]
+        c = Counters()
+        c.cb = ctypes.sizeof(c)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(c), c.cb):
+            return int(c.WorkingSetSize)
+    except Exception:
+        pass
+    return None
+
+
+class MetricsApi:
+    """What a web app sees as `runtime_metrics`: the same numbers, with readable names."""
+    def __init__(self, metrics):
+        self._m = metrics
+
+    def current(self):
+        """Everything in one dictionary: http, streams, event_loop, threads, database, cache, jobs, system, routes, health."""
+        return self._m.current()
+
+    def history(self, seconds=60):
+        """Requests, errors and average ms for each of the last `seconds` seconds (oldest first)."""
+        return self._m.history(seconds)
+
+    def routes(self, top=20):
+        """The busiest addresses: requests, average and slowest time, errors."""
+        return self._m.routes_table(top)
+
+    def health(self):
+        """{"status": "ok" | "degraded" | "failing", "reasons": [...]}"""
+        return self._m.current()["health"]
+
+    def cluster(self):
+        """Totals over all workers (and servers sharing a PostgreSQL database)."""
+        return self._m.cluster()
+
+    def prometheus(self):
+        return self._m.prometheus()
+
+    @property
+    def requests_per_second(self):
+        return self._m.requests_per_second(10)
+
+    @property
+    def requests_total(self):
+        return self._m.requests
 
 
 # ── accounts ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -699,13 +1337,16 @@ class Auth:
         self.ctx.session["uid"] = row["id"]
         self.ctx.session["t"] = int(time.time())
         user = self.ctx.user = self.get(row["id"])
+        if self.ctx.ns is not None:
+            self.ctx.ns["user"] = self.ctx.ns["current_user"] = user
         return user
 
     def logout(self):
         self.ctx.session.pop("uid", None)
         self.ctx.session.pop("t", None)
         self.ctx.user = None
-        self.ctx.ns["user"] = None
+        if self.ctx.ns is not None:
+            self.ctx.ns["user"] = self.ctx.ns["current_user"] = None
 
     def set_password(self, uid, password):
         if not isinstance(password, str) or not 8 <= len(password) <= 1000:
@@ -715,6 +1356,9 @@ class Auth:
     def set_role(self, uid, role):
         self.site.db.run("UPDATE nyx_users SET role = ? WHERE id = ?", role, uid)
         self.site.users.pop(uid, None)
+
+
+Auth.log_in, Auth.log_out = Auth.login, Auth.logout
 
 
 class Jobs:
@@ -727,6 +1371,8 @@ class Jobs:
         self.site.tables()
         return self.site.db.insert("nyx_jobs", name=name, payload=json.dumps(payload, default=str), status="new",
                                    run_at=time.time() + delay, tries=0)
+
+    add = enqueue
 
     def pending(self):
         self.site.tables()
@@ -806,6 +1452,13 @@ class Ctx:
                   websocket=self.websocket, header=self.header, status=self.status, cookie=self.cookie,
                   user=self.user, auth=Auth(self), login_required=self.login_required, require_role=self.require_role,
                   layout="_layout.pyp" if site.has_layout() else None)
+        # the same things with longer, speaking names (use whichever you like)
+        ns.update(route_parameters=r.params, query_parameters=r.query, form_fields=ns["form"], uploaded_files=ns["files"],
+                  request_method=r.method, current_user=self.user, accounts=ns["auth"], redirect_to=self.redirect,
+                  stop_with_error=self.abort, respond_with_text=self.send, respond_with_json=self.send_json,
+                  respond_with_file=self.send_file, respond_with_stream=self.stream, server_sent_events=self.sse,
+                  open_websocket=self.websocket, set_header=self.header, set_status=self.status, set_cookie=self.cookie,
+                  require_login=self.login_required, page_title="")
         return ns
 
     def include(self, name, **variables):
@@ -927,13 +1580,17 @@ class Site:
         self.cache = {}                                 # path -> (stamp, code, line map)
         self.files = {}                                 # path -> (stamp, headers, body)  small static files
         self.secret = self._secret()
-        self.db = DB(db or os.environ.get("NYX_DB", "nyx.db"))
+        self.db = db if isinstance(db, DB) else open_database(db or os.environ.get("NYX_DB"), "nyx.db")
         self.filters = FILTERS
         self.hub, self.kv, self.jobs = Hub(self), Cache(self), Jobs(self)
+        self.metrics, self.server = Metrics(self), None
+        self.metrics_address = self.health_address = self.metrics_token = None
         self.base_ns = {"e": e, "_e": e, "_f": FILTERS, "filters": FILTERS, "Raw": Raw, "db": self.db, "site": self,
                         "json": json, "time": time, "os": os, "re": re, "title": "", "content": "",
                         "cache": self.kv, "jobs": self.jobs, "publish": self.hub.publish,
-                        "rate_limit": self.rate_limit}
+                        "rate_limit": self.rate_limit, "database": self.db, "escape_html": e, "shared_cache": self.kv,
+                        "background_jobs": self.jobs, "publish_message": self.hub.publish,
+                        "limit_requests": self.limit_requests, "runtime_metrics": MetricsApi(self.metrics)}
 
     def tables(self):
         """Create nyx's own tables (users, cache, rate limits, jobs) the first time they are needed."""
@@ -945,7 +1602,8 @@ class Site:
             db = self.db
             for attempt in (0, 1):
                 try:
-                    self._create_tables(db)
+                    with db.schema_lock():
+                        self._create_tables(db)
                     break
                 except Exception:
                     if attempt:
@@ -961,6 +1619,7 @@ CREATE TABLE IF NOT EXISTS nyx_users (id %(pk)s, username VARCHAR(190) NOT NULL 
                                       role VARCHAR(40) NOT NULL DEFAULT 'user', created DOUBLE PRECISION);
 CREATE TABLE IF NOT EXISTS nyx_cache (k VARCHAR(190) PRIMARY KEY, v TEXT, exp DOUBLE PRECISION);
 CREATE TABLE IF NOT EXISTS nyx_rate (k VARCHAR(190) PRIMARY KEY, win BIGINT, n INTEGER);
+CREATE TABLE IF NOT EXISTS nyx_metrics (id VARCHAR(190) PRIMARY KEY, ts DOUBLE PRECISION, data TEXT);
 CREATE TABLE IF NOT EXISTS nyx_jobs (id %(pk)s, name VARCHAR(100), payload TEXT, status VARCHAR(10), run_at DOUBLE PRECISION,
                                      started DOUBLE PRECISION, tries INTEGER, error TEXT);
 CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
@@ -993,6 +1652,10 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
         if secrets.randbelow(500) == 0:
             self.db.run("DELETE FROM nyx_rate WHERE win < ?", int(now) - 60)
 
+    def limit_requests(self, key, limit, per_seconds=60):
+        """rate_limit() with a longer name: limit_requests("post:" + current_user.username, 10, per_seconds=600)"""
+        return self.rate_limit(key, limit, per_seconds)
+
     def flood(self, ip):
         """Cheap per-process limit of requests per minute for one address (--flood N).  True = too many."""
         if not self.flood_limit:
@@ -1008,6 +1671,39 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
 
     def has_layout(self):
         return os.path.isfile(os.path.join(self.root, "_layout.pyp"))
+
+    def has_jobs(self):
+        return os.path.isdir(os.path.join(self.root, "_jobs"))
+
+    def special_page(self, name):
+        """The file of an error page like _404.pyp, or None."""
+        path = os.path.join(self.root, name)
+        return path if os.path.isfile(path) else None
+
+    def route_label(self, path):
+        """A short name for the page file in the metrics (never contains the visitor's input)."""
+        try:
+            return "/" + os.path.relpath(path, self.root).replace(os.sep, "/")
+        except (ValueError, TypeError):
+            return "(page)"
+
+    def page_defaults(self, ns, page):
+        """Hook: set variables before a page runs (used by single-file apps)."""
+
+    def startup(self):
+        """Hook: runs once in every server process before the first request."""
+
+    def source_for(self, filename):
+        """-> (line map, source lines, name to show) for crash pages, or None."""
+        hit = self.cache.get(filename)
+        if not hit:
+            return None
+        try:
+            with open(filename, encoding="utf-8") as f:
+                lines = f.read().replace("\r\n", "\n").split("\n")
+        except OSError:
+            lines = []
+        return hit[2], lines, os.path.relpath(filename, self.root)
 
     @staticmethod
     def _secret():
@@ -1114,6 +1810,7 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
 
     # static files ------------------------------------------------------------------------------------------------
     def static(self, req, path):
+        req.route = "(static files)"
         if req.method not in ("GET", "HEAD"):
             return 405, {"allow": "GET, HEAD"}, b"Method Not Allowed"
         if os.path.splitext(path)[1].lower() in _DENY:
@@ -1199,9 +1896,12 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
         """Run one .pyp file for a request -> (status, headers, body bytes)."""
         ctx = Ctx(self, req)
         req.params = params or {}
+        if req.route is None:
+            req.route = getattr(path, "address", None) or self.route_label(path)
         if status:
             ctx.res.status = status
         ns = ctx.namespace()
+        self.page_defaults(ns, path)
         ns["error_status"], ns["error_message"] = status, message
         try:
             try:
@@ -1227,7 +1927,9 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
                 return
             content = Raw("".join(ctx.out))
             ctx.out.clear()
-            ns["content"], ns["layout"] = content, None
+            ns["content"], ns["page_content"], ns["layout"] = content, content, None
+            if ns.get("page_title"):
+                ns["title"] = ns["page_title"]
             exec(self.load(self.inside(layout)), ns)
 
     def _finish(self, ctx):
@@ -1249,9 +1951,11 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
         return ctx.res.status, headers, body
 
     def error_page(self, req, status, message=None, ctx=None):
+        if req.route is None:
+            req.route = "(error %d)" % status
         for name in ("_%d.pyp" % status, "_error.pyp"):
-            path = os.path.join(self.root, name)
-            if os.path.isfile(path):
+            path = self.special_page(name)
+            if path:
                 try:
                     return self.run_page(req, path, None, status, message, _depth=1)
                 except Exception:
@@ -1270,17 +1974,13 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
             return self.error_page(req, 500) if depth == 0 else (500, {"content-type": "text/plain"}, b"Internal Server Error")
         lines = []
         for fr in traceback.extract_tb(ex.__traceback__):
-            hit = self.cache.get(fr.filename)
+            hit = self.source_for(fr.filename)
             if hit:
-                n = hit[2][fr.lineno - 1] if 0 < fr.lineno <= len(hit[2]) else fr.lineno
-                lines.append('  page "%s", line %d, in %s' % (os.path.relpath(fr.filename, self.root), n, fr.name))
-                try:
-                    with open(fr.filename, encoding="utf-8") as f:
-                        src = f.read().replace("\r\n", "\n").split("\n")
-                    for i in range(max(0, n - 3), min(len(src), n + 2)):
-                        lines.append("    %s %4d | %s" % (">" if i + 1 == n else " ", i + 1, src[i]))
-                except OSError:
-                    pass
+                lmap, src, shown = hit
+                n = lmap[fr.lineno - 1] if 0 < fr.lineno <= len(lmap) else fr.lineno
+                lines.append('  page "%s", line %d, in %s' % (shown, n, fr.name))
+                for i in range(max(0, n - 3), min(len(src), n + 2)):
+                    lines.append("    %s %4d | %s" % (">" if i + 1 == n else " ", i + 1, src[i]))
         msg = "%s: %s" % (type(ex).__name__, ex)
         body = "<!doctype html><title>Error</title><body style='font:14px monospace;padding:1em'>" \
                "<h2 style='color:#b00'>%s</h2><pre>%s</pre><p>(debug mode: pass --no-debug to hide this)</p>" % (
@@ -1296,6 +1996,27 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
         origin = h.get("origin")
         return bool(origin) and urlsplit(origin).netloc.lower() != h.get("host", "").lower()
 
+    def metrics_response(self, req):
+        """The built-in /metrics (JSON or Prometheus text) and /health addresses, or None for any other address."""
+        path = req.path.rstrip("/") or "/"
+        if path == self.metrics_address or path == self.health_address:
+            if self.metrics_token:
+                given = req.headers.get("authorization", "")[7:] if req.headers.get("authorization", "").lower().startswith("bearer ") else req.query.get("token", "")
+                if not hmac.compare_digest(given.encode(), self.metrics_token.encode()):
+                    return 401, {"content-type": "text/plain", "www-authenticate": "Bearer"}, b"Metrics need a token"
+            req.route = path
+            hdrs = {"content-type": "application/json", "cache-control": "no-store"}
+            if path == self.health_address:
+                health = self.metrics.current()["health"]
+                return (503 if health["status"] == "failing" else 200), hdrs, json.dumps(health).encode()
+            if req.query.get("format") == "prometheus":
+                return 200, {"content-type": "text/plain; version=0.0.4; charset=utf-8", "cache-control": "no-store"}, self.metrics.prometheus().encode()
+            what = req.query.get("show")
+            api = MetricsApi(self.metrics)
+            body = api.cluster() if what == "cluster" else api.history(int(req.query.get("seconds", "60") or 60)) if what == "history" else api.current()
+            return 200, hdrs, json.dumps(body, default=str).encode()
+        return None
+
     def handle(self, req):
         """Everything for one request, in a worker thread -> (status, headers, body)."""
         r = self._handle(req)
@@ -1304,6 +2025,10 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
     def _handle(self, req):
         if req.method in ("POST", "PUT", "PATCH", "DELETE") and not self.cross_origin and self.cross_site(req):
             return self.error_page(req, 403, "Cross-site request blocked")
+        if self.metrics_address or self.health_address:
+            hit = self.metrics_response(req)
+            if hit:
+                return hit
         found = self.resolve(req.path)
         if found:
             kind, path, params = found
@@ -1313,6 +2038,696 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
                     return r
             else:
                 return self.run_page(req, path, params)
+        return self.error_page(req, 404)
+
+
+# ── single-file apps: one readable .nyx file with pages, styles, scripts, database schema, jobs ─────────────────
+# An app file looks like XML with long names and blank lines between the parts.  Code and HTML are written as they are
+# (no escaping needed).  See the README chapter "One file".
+_ATTR = r"""\s+[A-Za-z_][\w-]*\s*=\s*(?:"[^"]*"|'[^']*')"""
+_OPEN_TAG = re.compile(r"<([a-z_]+)((?:%s)*)\s*(/?)>" % _ATTR)
+_ATTR_PAIR = re.compile(r"""([A-Za-z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_SKIP = re.compile(r"\s*(?:<!--.*?-->\s*)*", re.S)
+
+#            kind of element, what it may contain
+_ELEMENTS = {
+    "configuration":     ("container", {"database", "setting"}),
+    "setting":           ("empty", set()),
+    "database":          ("container", {"table"}),
+    "table":             ("container", {"column", "index"}),
+    "column":            ("empty", set()),
+    "index":             ("empty", set()),
+    "database_schema":   ("text", set()),
+    "shared_code":       ("text", set()),
+    "stylesheet":        ("text", set()),
+    "script":            ("text", set()),
+    "layout":            ("text", set()),
+    "partial":           ("text", set()),
+    "asset":             ("text", set()),
+    "page":              ("container", {"logic", "content"}),
+    "action":            ("container", {"logic"}),
+    "error_page":        ("container", {"logic", "content"}),
+    "event_stream":      ("empty", set()),
+    "live_connection":   ("container", {"logic", "when_opened", "when_message_received", "when_closed"}),
+    "background_job":    ("container", {"logic"}),
+    "logic":             ("text", set()),
+    "content":           ("text", set()),
+    "when_opened":       ("text", set()),
+    "when_message_received": ("text", set()),
+    "when_closed":       ("text", set()),
+}
+_TOP = {"configuration", "database_schema", "shared_code", "stylesheet", "script", "layout", "partial", "asset", "page", "action",
+        "error_page", "event_stream", "live_connection", "background_job"}
+_SETTINGS = {"login_page": "address people are sent to when a page needs a login (default /login)",
+             "max_upload_megabytes": "largest file upload (default 1024)",
+             "max_body_megabytes": "largest form or JSON body (default 10)",
+             "metrics_address": "serve the runtime metrics as JSON at this address, for example /metrics (default: off)",
+             "health_address": "serve a health check at this address, for example /health (default: off)",
+             "metrics_token": "if set, the metrics address needs this token (Authorization: Bearer ... or ?token=...)",
+             "tls_certificate_file": "certificate for https (a path next to the app file; the build embeds it)",
+             "tls_private_key_file": "private key for https (a path next to the app file; the build embeds it)"}
+_DATABASE_ATTRS = {"postgres_url", "sqlite_file", "require_postgres"}
+_COLUMN_ATTRS = {"name", "type", "required", "default", "unique", "length"}
+
+
+class Element:
+    def __init__(self, name, attrs, body, line, body_line, children):
+        self.name, self.attrs, self.body, self.line, self.body_line, self.children = name, attrs, body, line, body_line, children
+
+    def child(self, name):
+        return next((c for c in self.children if c.name == name), None)
+
+
+class _Lines:
+    """Line numbers for positions in the file."""
+    def __init__(self, text):
+        self.starts = [i for i, ch in enumerate(text) if ch == "\n"]
+
+    def __call__(self, pos):
+        return bisect.bisect_left(self.starts, pos) + 1
+
+
+def _parse_block(text, line_of, filename, pos, end, allowed, parent):
+    items = []
+    while True:
+        pos = _SKIP.match(text, pos, end).end()
+        if pos >= end:
+            return items
+        m = _OPEN_TAG.match(text, pos, end)
+        line = line_of(pos)
+        if not m:
+            raise TemplateError("%s:%d: expected a tag like <%s>, found: %s" % (
+                filename, line, sorted(allowed)[0] if allowed else "page", text[pos:pos + 30].split("\n")[0]))
+        name = m.group(1)
+        if name not in allowed:
+            raise TemplateError("%s:%d: <%s> is not allowed inside <%s>. Allowed here: %s" % (
+                filename, line, name, parent, ", ".join("<%s>" % n for n in sorted(allowed)) or "nothing"))
+        kind, kids = _ELEMENTS[name]
+        attrs = {k: _unescape(a if a is not None else b) for k, a, b in _ATTR_PAIR.findall(m.group(2))}
+        if m.group(3):
+            if kind == "container":
+                items.append(Element(name, attrs, "", line, line, []))
+                pos = m.end()
+                continue
+            if kind != "empty":
+                raise TemplateError("%s:%d: <%s> needs a closing </%s> (it is not a single tag)" % (filename, line, name, name))
+            items.append(Element(name, attrs, "", line, line, []))
+            pos = m.end()
+            continue
+        if kind == "empty":
+            raise TemplateError("%s:%d: <%s> is a single tag: end it with  />" % (filename, line, name))
+        close = text.find("</%s>" % name, m.end(), end)
+        if close < 0:
+            raise TemplateError("%s:%d: <%s> is opened here but never closed with </%s>" % (filename, line, name, name))
+        children = _parse_block(text, line_of, filename, m.end(), close, kids, name) if kind == "container" else []
+        items.append(Element(name, attrs, text[m.end():close], line, line_of(m.end()), children))
+        pos = close + len(name) + 3
+
+
+def _dedent(body, body_line):
+    """The text between a tag pair without the common indentation -> (text, line number of its first line)."""
+    lines = body.split("\n")
+    if lines[0].strip():                                    # text on the same line as the opening tag
+        return "\n".join([lines[0].strip()] + textwrap.dedent("\n".join(lines[1:])).split("\n")).rstrip(), body_line
+    lines, line = lines[1:], body_line + 1
+    while lines and not lines[0].strip():
+        lines.pop(0)
+        line += 1
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return textwrap.dedent("\n".join(lines)), line
+
+
+# ── the readable tags inside <content>, <layout> and <partial> ──────────────────────────────────────────────────
+_CONTENT_NAMES = "show|if|otherwise_if|otherwise|repeat|when_empty|set|include|include_stylesheet|include_script"
+_CONTENT_TAG = re.compile(r"<(/?)(%s)((?:%s)*)\s*(/?)>" % (_CONTENT_NAMES, _ATTR))
+_COMMENT = re.compile(r"<comment>(.*?)</comment>", re.S)
+_ALLOWED_ATTRS = {"show": {"value", "raw"}, "if": {"condition"}, "otherwise_if": {"condition"}, "otherwise": set(),
+                  "repeat": {"for", "in"}, "when_empty": set(), "set": {"name", "value"}, "include": None,
+                  "include_stylesheet": set(), "include_script": set()}
+_SINGLE = {"show", "otherwise_if", "otherwise", "when_empty", "set", "include", "include_stylesheet", "include_script"}
+_CSS_LINK = '<link rel="stylesheet" href="/assets/app.css">'
+_JS_LINK = '<script src="/assets/app.js" defer></script>'
+
+
+def translate_content(text, filename, first_line, has_css=False, has_js=False, is_layout=False):
+    """Readable tags -> the {{ }} / {% %} syntax the template compiler knows.  Line numbers stay the same."""
+    def fail(msg, pos):
+        raise TemplateError("%s:%d: %s" % (filename, first_line + text.count("\n", 0, pos), msg))
+
+    def comment(m):
+        return "{#" + m.group(1).replace("#}", "# }") + "#}"
+    text = _COMMENT.sub(comment, text)
+    toks = []
+    for m in _CONTENT_TAG.finditer(text):
+        closing, name, raw_attrs, selfclose = bool(m.group(1)), m.group(2), m.group(3), bool(m.group(4))
+        attrs = {k: _unescape(a if a is not None else b) for k, a, b in _ATTR_PAIR.findall(raw_attrs)}
+        toks.append({"m": m, "close": closing, "name": name, "attrs": attrs, "self": selfclose, "empty": False})
+    stack = []
+    for t in toks:                                                  # check nesting, find repeats that have <when_empty />
+        name, pos = t["name"], t["m"].start()
+        if name in _SINGLE:
+            if t["close"] or not t["self"]:
+                fail("<%s> is a single tag: write it as <%s ... />" % (name, name), pos)
+            if name in ("otherwise_if", "otherwise"):
+                if not stack or stack[-1]["name"] != "if":
+                    fail("<%s /> only works inside <if> ... </if>" % name, pos)
+            elif name == "when_empty":
+                if not stack or stack[-1]["name"] != "repeat":
+                    fail("<when_empty /> only works inside <repeat> ... </repeat>", pos)
+                stack[-1]["empty"] = True
+        elif t["close"]:
+            if not stack or stack[-1]["name"] != name:
+                fail("</%s> closes nothing%s" % (name, (" (the open tag is <%s>)" % stack[-1]["name"]) if stack else ""), pos)
+            stack.pop()
+        else:
+            if t["self"]:
+                fail("<%s> needs a closing </%s>" % (name, name), pos)
+            t["pos"] = pos
+            stack.append(t)
+    if stack:
+        fail("<%s> is opened here but never closed" % stack[-1]["name"], stack[-1]["pos"])
+
+    def need(t, *names):
+        allowed = _ALLOWED_ATTRS[t["name"]]
+        for k in t["attrs"]:
+            if allowed is not None and k not in allowed:
+                fail("<%s> has no attribute %r (it has: %s)" % (t["name"], k, ", ".join(sorted(allowed)) or "none"), t["m"].start())
+        for n in names:
+            if not t["attrs"].get(n, "").strip():
+                fail("<%s> needs %s=\"...\"" % (t["name"], n), t["m"].start())
+
+    def code(t, key):
+        v = " ".join(t["attrs"][key].split())
+        if "}}" in v or "%}" in v or "#}" in v:
+            fail("the value of %s contains a character combination the template cannot handle: %s" % (key, v), t["m"].start())
+        return v
+
+    out, pos, counter, opens, seen = [], 0, 0, [], {"css": False, "js": False}
+    for t in toks:
+        m, name = t["m"], t["name"]
+        out.append(text[pos:m.start()])
+        pos = m.end()
+        extra = "\n" * m.group(0).count("\n")                       # a tag over several lines keeps the line count
+        if name == "show":
+            need(t)
+            if ("value" in t["attrs"]) == ("raw" in t["attrs"]):
+                fail('<show> needs exactly one of value="..." (escaped) or raw="..." (not escaped)', m.start())
+            rep = "{{ %s }}" % code(t, "value") if "value" in t["attrs"] else "{{ %s | safe }}" % code(t, "raw")
+        elif name == "set":
+            need(t, "name", "value")
+            rep = "{%% set %s = %s %%}" % (t["attrs"]["name"].strip(), code(t, "value"))
+        elif name == "include":
+            if not t["attrs"].get("partial", "").strip():
+                fail('<include> needs partial="name of the partial"', m.start())
+            args = ["%r" % t["attrs"]["partial"].strip()]
+            for k, v in t["attrs"].items():
+                if k != "partial":
+                    args.append("%s=%s" % (k.replace("-", "_"), " ".join(v.split())))
+            rep = "{%% include %s %%}" % ", ".join(args)
+        elif name == "include_stylesheet":
+            rep, seen["css"] = (_CSS_LINK if has_css else ""), True
+        elif name == "include_script":
+            rep, seen["js"] = (_JS_LINK if has_js else ""), True
+        elif name in ("otherwise_if", "otherwise", "when_empty"):
+            if name == "otherwise_if":
+                need(t, "condition")
+                rep = "{%% elif %s %%}" % code(t, "condition")
+            elif name == "otherwise":
+                need(t)
+                rep = "{% else %}"
+            else:
+                need(t)
+                rep = "{% end %}{% else %}"                         # ends the loop, the else belongs to the if before it
+        elif t["close"]:
+            opens.pop()
+            rep = "{% end %}"
+        elif name == "if":
+            need(t, "condition")
+            opens.append(t)
+            rep = "{%% if %s %%}" % code(t, "condition")
+        else:                                                       # <repeat for="x" in="xs">
+            need(t, "for", "in")
+            opens.append(t)
+            target, seq = " ".join(t["attrs"]["for"].split()), code(t, "in")
+            if t["empty"]:
+                counter += 1
+                rep = "{%% py _nyx_seq_%d = list(%s) %%}{%% if _nyx_seq_%d %%}{%% for %s in _nyx_seq_%d %%}" % (counter, seq, counter, target, counter)
+                t["seq"] = counter
+            else:
+                rep = "{%% for %s in %s %%}" % (target, seq)
+        out.append(rep + extra)
+    out.append(text[pos:])
+    result = "".join(out)
+    if is_layout:                                                   # a layout without the include tags gets them automatically
+        if has_css and not seen["css"]:
+            result = re.sub(r"(?i)</head>", lambda _m: _CSS_LINK + "</head>", result, count=1)
+        if has_js and not seen["js"]:
+            result = re.sub(r"(?i)</body>", lambda _m: _JS_LINK + "</body>", result, count=1)
+    return result
+
+
+# ── the parsed app ──────────────────────────────────────────────────────────────────────────────────────────────
+class Route:
+    def __init__(self, kind, address, methods, code, layout, title, segments, line):
+        self.kind, self.address, self.methods, self.code, self.layout, self.title = kind, address, methods, code, layout, title
+        self.segments, self.line = segments, line
+        self.rank = tuple({"static": 0, "param": 1, "rest": 2}[k] for k, _ in segments)
+
+    def match(self, parts):
+        params = {}
+        for i, (kind, value) in enumerate(self.segments):
+            if kind == "rest":
+                if len(parts) <= i:
+                    return None
+                params[value] = "/".join(parts[i:])
+                return params
+            if i >= len(parts) or (kind == "static" and parts[i] != value):
+                return None
+            if kind == "param":
+                params[value] = parts[i]
+        return params if len(parts) == len(self.segments) else None
+
+
+class Compiled:
+    def __init__(self, code):
+        self.code = code
+
+
+class App:
+    def __init__(self, filename):
+        self.filename, self.name, self.settings, self.schema = filename, "", {}, ""
+        self.css, self.js, self.layouts, self.partials, self.routes, self.error_pages = "", "", {}, {}, [], {}
+        self.assets, self.jobs, self.sources, self.version, self.shared = {}, {}, {}, "", []
+        self.database, self.tables = None, []
+
+
+def _address(el, filename):
+    addr = el.attrs.get("address", "").strip()
+    if not addr.startswith("/"):
+        raise TemplateError('%s:%d: <%s> needs address="/something"' % (filename, el.line, el.name))
+    segs = []
+    parts = [p for p in addr.split("/") if p]
+    for i, part in enumerate(parts):
+        m = re.fullmatch(r"\{([A-Za-z_]\w*)(\.\.\.)?\}", part)
+        if m:
+            if m.group(2) and i != len(parts) - 1:
+                raise TemplateError("%s:%d: {%s...} must be the last part of the address" % (filename, el.line, m.group(1)))
+            segs.append(("rest" if m.group(2) else "param", m.group(1)))
+        elif "{" in part or "}" in part:
+            raise TemplateError('%s:%d: bad address part %r: write {name} for a variable part, {name...} for "the rest"' % (filename, el.line, part))
+        else:
+            segs.append(("static", part))
+    return addr, segs
+
+
+def _check_attributes(el, allowed, shown):
+    for k in el.attrs:
+        if k not in allowed:
+            raise TemplateError("%s:%d: <%s> has no attribute %r (it has: %s)" % (shown, el.line, el.name, k, ", ".join(sorted(allowed))))
+
+
+def _read_configuration(app, el, shown):
+    for item in el.children:
+        if item.name == "setting":
+            key = item.attrs.get("name", "")
+            if key not in _SETTINGS:
+                raise TemplateError("%s:%d: unknown setting %r. Settings: %s" % (shown, item.line, key, ", ".join(sorted(_SETTINGS))))
+            app.settings[key] = item.attrs.get("value", "")
+            continue
+        if app.database is not None:
+            raise TemplateError("%s:%d: there is more than one <database>" % (shown, item.line))
+        _check_attributes(item, _DATABASE_ATTRS, shown)
+        postgres = re.sub(r"\$\{(\w+)\}", lambda mm: os.environ.get(mm.group(1), ""), item.attrs.get("postgres_url", "")).strip()
+        app.database = {"postgres_url": postgres or None, "sqlite_file": item.attrs.get("sqlite_file", "app.db"),
+                        "require_postgres": item.attrs.get("require_postgres", "no").lower() in ("yes", "true")}
+        for table in item.children:
+            _check_attributes(table, {"name"}, shown)
+            name = table.attrs.get("name", "")
+            if not _NAME.match(name) or name.startswith("nyx_"):
+                raise TemplateError('%s:%d: <table> needs a name made of letters, digits and _ (not starting with nyx_)' % (shown, table.line))
+            columns, indexes = [], []
+            for part in table.children:
+                if part.name == "column":
+                    _check_attributes(part, _COLUMN_ATTRS, shown)
+                    column = dict(part.attrs, type=part.attrs.get("type", "text"))
+                    try:
+                        _column_sql(None, name, column, True)
+                    except ValueError as ex:
+                        raise TemplateError("%s:%d: %s" % (shown, part.line, ex)) from None
+                    columns.append(column)
+                else:
+                    _check_attributes(part, {"columns", "unique"}, shown)
+                    indexes.append(dict(part.attrs))
+            if any(t["name"] == name for t in app.tables):
+                raise TemplateError("%s:%d: the table %r is declared twice" % (shown, table.line, name))
+            app.tables.append({"name": name, "columns": columns, "indexes": indexes})
+
+
+def parse_app(text, filename="app.nyx"):
+    """Parse a .nyx file -> App.  Errors are TemplateError('file:line: what is wrong')."""
+    text = text.replace("\r\n", "\n")
+    shown = os.path.basename(filename)
+    line_of = _Lines(text)
+    start = _SKIP.match(text, 0).end()
+    m = _OPEN_TAG.match(text, start)
+    if not m or m.group(1) != "application" or m.group(3):
+        raise TemplateError("%s:%d: the file must start with <application name=\"...\"> and end with </application>" % (shown, line_of(start)))
+    close = text.rfind("</application>")
+    if close < m.end():
+        raise TemplateError("%s:%d: <application> is never closed with </application>" % (shown, line_of(start)))
+    if text[close + 14:].strip():
+        raise TemplateError("%s:%d: there is text after </application>" % (shown, line_of(close + 14)))
+    app = App(shown)
+    attrs = {k: _unescape(a if a is not None else b) for k, a, b in _ATTR_PAIR.findall(m.group(2))}
+    app.name, app.version = attrs.get("name", "app"), attrs.get("version", "")
+    elements = _parse_block(text, line_of, shown, m.end(), close, _TOP, "application")
+    lines = text.split("\n")
+    css, js = [], []
+    for el in elements:
+        if el.name == "configuration":
+            if el is not elements[0]:
+                raise TemplateError("%s:%d: <configuration> belongs at the very start of the file (right after <application>)" % (shown, el.line))
+            _read_configuration(app, el, shown)
+        elif el.name == "database_schema":
+            app.schema += _dedent(el.body, el.body_line)[0] + "\n"
+        elif el.name == "stylesheet":
+            css.append(_dedent(el.body, el.body_line)[0])
+        elif el.name == "script":
+            js.append(_dedent(el.body, el.body_line)[0])
+    app.css, app.js = "\n\n".join(css), "\n\n".join(js)
+    has_css, has_js = bool(app.css.strip()), bool(app.js.strip())
+
+    def compile_into(label, content_el, logic_el, is_layout=False, prefix=()):
+        display = "%s [%s]" % (shown, label)
+        logic, logic_line, offset, translated = None, 1, 0, ""
+        pairs = list(prefix)
+        if logic_el is not None:
+            body, ln = _dedent(logic_el.body, logic_el.body_line)
+            pairs += [(t, ln + i) for i, t in enumerate(body.split("\n"))]
+        if pairs:
+            logic = pairs
+        if content_el is not None:
+            body, ln = _dedent(content_el.body, content_el.body_line)
+            offset = ln - 1
+            translated = translate_content(body, shown, ln, has_css, has_js, is_layout)
+        try:
+            code, lmap = compile_template(translated, display, offset, logic)
+        except TemplateError as ex:
+            msg = str(ex)
+            raise TemplateError(msg.replace(display, shown, 1)) from None
+        app.sources[display] = (lmap, lines, shown)
+        return code, display
+
+    def guard(el):
+        out = []
+        if el.attrs.get("requires_login", "").lower() in ("yes", "true"):
+            out.append(("login_required()", el.line))
+        if el.attrs.get("requires_role"):
+            out.append(("require_role(%s)" % ", ".join(repr(r.strip()) for r in el.attrs["requires_role"].split(",")), el.line))
+        return out
+
+    def methods_of(el, default):
+        return set(el.attrs.get("methods", default).upper().replace(",", " ").split())
+
+    for el in elements:
+        name = el.name
+        if name in ("page", "action"):
+            addr, segs = _address(el, shown)
+            if name == "page" and el.child("content") is None and el.child("logic") is None:
+                raise TemplateError("%s:%d: <page> needs a <content> or a <logic> part" % (shown, el.line))
+            code, _ = compile_into("page " + addr, el.child("content"), el.child("logic"), prefix=guard(el))
+            layout = el.attrs.get("layout", "default" if name == "page" else "none").strip()
+            app.routes.append(Route("page", addr, methods_of(el, "GET POST"), code, layout, el.attrs.get("title", ""), segs, el.line))
+        elif name == "layout":
+            lname = el.attrs.get("name", "default")
+            if lname in app.layouts or lname in app.partials:
+                raise TemplateError("%s:%d: the name %r is already used by a layout or partial" % (shown, el.line, lname))
+            app.layouts[lname] = Compiled(compile_into("layout " + lname, el, None, True)[0])
+        elif name == "partial":
+            pname = el.attrs.get("name", "").strip()
+            if not pname or pname in app.partials or pname in app.layouts:
+                raise TemplateError("%s:%d: <partial> needs a name=\"...\" that is not used yet" % (shown, el.line))
+            app.partials[pname] = Compiled(compile_into("partial " + pname, el, None)[0])
+        elif name == "error_page":
+            st = el.attrs.get("status", "any").strip()
+            if st != "any" and not st.isdigit():
+                raise TemplateError('%s:%d: <error_page status="404"> or status="any"' % (shown, el.line))
+            code, _ = compile_into("error page " + st, el.child("content"), el.child("logic"))
+            app.error_pages[int(st) if st != "any" else "any"] = Route("error", "", set(), code, el.attrs.get("layout", "default"), el.attrs.get("title", ""), [], el.line)
+        elif name == "event_stream":
+            addr, segs = _address(el, shown)
+            chans = el.attrs.get("channels") or el.attrs.get("channel")
+            if not chans:
+                raise TemplateError('%s:%d: <event_stream> needs channel="expression", for example channel="\'room:\' + route_parameters[\'id\']"' % (shown, el.line))
+            pairs = guard(el) + [("server_sent_events(%s)" % " ".join(chans.split()), el.line)]
+            display = "%s [event stream %s]" % (shown, addr)
+            try:
+                code, lmap = compile_template("", display, 0, pairs)
+            except TemplateError as ex:
+                raise TemplateError(str(ex).replace(display, shown, 1)) from None
+            app.sources[display] = (lmap, lines, shown)
+            app.routes.append(Route("page", addr, {"GET"}, code, "none", "", segs, el.line))
+        elif name == "live_connection":
+            addr, segs = _address(el, shown)
+            pairs = guard(el)
+            logic = el.child("logic")
+            if logic is not None:
+                body, ln = _dedent(logic.body, logic.body_line)
+                pairs += [(t, ln + i) for i, t in enumerate(body.split("\n"))]
+            handlers = []
+            for tag, func, params in (("when_opened", "_nyx_when_opened", "connection"),
+                                      ("when_message_received", "_nyx_when_message_received", "connection, message"),
+                                      ("when_closed", "_nyx_when_closed", "connection")):
+                child = el.child(tag)
+                if child is None:
+                    continue
+                body, ln = _dedent(child.body, child.body_line)
+                pairs.append(("def %s(%s):" % (func, params), child.line))
+                pairs += [("    " + t, ln + i) for i, t in enumerate(body.split("\n"))] or [("    pass", child.line)]
+                pairs.append(("    pass", child.line))
+                handlers.append("on_%s=%s" % ({"when_opened": "open", "when_message_received": "message", "when_closed": "close"}[tag], func))
+            pairs.append(("open_websocket(%s)" % ", ".join(handlers), el.line))
+            display = "%s [live connection %s]" % (shown, addr)
+            try:
+                code, lmap = compile_template("", display, 0, pairs)
+            except TemplateError as ex:
+                raise TemplateError(str(ex).replace(display, shown, 1)) from None
+            app.sources[display] = (lmap, lines, shown)
+            app.routes.append(Route("page", addr, {"GET"}, code, "none", "", segs, el.line))
+        elif name == "shared_code":
+            body, ln = _dedent(el.body, el.body_line)
+            display = "%s [shared code]" % shown
+            try:
+                code, lmap = compile_template("", display, 0, [(t, ln + i) for i, t in enumerate(body.split("\n"))])
+            except TemplateError as ex:
+                raise TemplateError(str(ex).replace(display, shown, 1)) from None
+            app.sources[display] = (lmap, lines, shown)
+            app.shared.append(code)
+        elif name == "background_job":
+            jname = el.attrs.get("name", "").strip()
+            if not re.fullmatch(r"\w+", jname):
+                raise TemplateError('%s:%d: <background_job name="..."> needs a name made of letters, digits and _' % (shown, el.line))
+            app.jobs[jname] = compile_into("job " + jname, None, el.child("logic"))[0]
+        elif name == "asset":
+            addr = el.attrs.get("address", "").strip()
+            if not addr.startswith("/"):
+                raise TemplateError('%s:%d: <asset> needs address="/file.txt"' % (shown, el.line))
+            body = _dedent(el.body, el.body_line)[0]
+            data = base64.b64decode("".join(body.split())) if el.attrs.get("encoding", "").lower() == "base64" else (body + "\n").encode("utf-8")
+            ctype = el.attrs.get("type") or mimetypes.guess_type(addr)[0] or "text/plain"
+            app.assets[addr] = (data, ctype)
+    if has_css:
+        app.assets["/assets/app.css"] = (app.css.encode("utf-8") + b"\n", "text/css")
+    if has_js:
+        app.assets["/assets/app.js"] = (app.js.encode("utf-8") + b"\n", "application/javascript")
+    return app
+
+
+class _JobCode:
+    """What the job runner expects from a job: run(**data)."""
+    def __init__(self, site, code):
+        self.site, self.code = site, code
+
+    def run(self, **data):
+        ns = dict(self.site.base_ns, _w=lambda text: None, job_data=data, **data)
+        exec(self.code, ns)
+
+
+class AppSite(Site):
+    """A site that lives in one .nyx file (read from disk and reloaded when it changes, or embedded in a bundle)."""
+    def __init__(self, app_path, text=None, **options):
+        self.app_path = app_path if text is None else None
+        self.display = os.path.basename(app_path)
+        root = os.path.dirname(os.path.abspath(app_path)) if text is None else os.getcwd()
+        if text is None:
+            with open(app_path, encoding="utf-8") as f:
+                text = f.read()
+            st = os.stat(app_path)
+            self.app_stamp = (st.st_mtime_ns, st.st_size)
+        self.app = parse_app(text, app_path)
+        cfg = self.app.settings
+        if not isinstance(options.get("db"), DB):               # which database: --db / NYX_DB, else the <database> of the file
+            wanted = options.get("db") or os.environ.get("NYX_DB")
+            config = self.app.database or {}
+            options["db"] = open_database(wanted or config.get("postgres_url"), config.get("sqlite_file", "app.db"),
+                                          config.get("require_postgres", False))
+        for key, setting in (("max_upload", "max_upload_megabytes"), ("max_body", "max_body_megabytes")):
+            if options.get(key) is None:
+                if cfg.get(setting):
+                    options[key] = int(float(cfg[setting]) * 1024 * 1024)
+                else:
+                    options.pop(key, None)
+        super().__init__(root, **options)
+        self.load_error, self._checked, self._schema_done = None, 0.0, None
+        self.jobs._module = self._job_module
+        self._apply_settings()
+
+    def _apply_settings(self):
+        cfg = self.app.settings
+        self.login_url = cfg.get("login_page", "/login")
+        self.metrics_address, self.health_address = cfg.get("metrics_address") or None, cfg.get("health_address") or None
+        self.metrics_token = cfg.get("metrics_token") or None
+        self.base_ns["application_name"] = self.app.name
+
+    # -- keeping up with the file ---------------------------------------------------------------------------------
+    def _fresh(self):
+        if not self.app_path:
+            return
+        now = time.monotonic()
+        if now - self._checked < 1:
+            return
+        self._checked = now
+        try:
+            st = os.stat(self.app_path)
+        except OSError:
+            return
+        stamp = (st.st_mtime_ns, st.st_size)
+        if stamp == self.app_stamp:
+            return
+        self.app_stamp = stamp
+        try:
+            with open(self.app_path, encoding="utf-8") as f:
+                self.app = parse_app(f.read(), self.app_path)
+            self.load_error = None
+            self.files.clear()
+            self._apply_settings()
+            self.startup()
+        except (TemplateError, OSError) as ex:                      # keep serving the old version
+            self.load_error = str(ex)
+            print("nyx: %s (still serving the previous version)" % ex, file=sys.stderr, flush=True)
+
+    def startup(self):
+        self.tables()
+        schema = self.app.schema.replace("{auto_id}", self.db.pk)
+        say = lambda text: print(text, file=sys.stderr, flush=True)
+        for attempt in (0, 1):
+            try:
+                with self.db.schema_lock():
+                    _declare(self.db, self.app.tables, say)         # <table> elements of the configuration
+                    if schema.strip() and schema != self._schema_done:
+                        self.db.script(schema)                      # plain SQL, if the app has any
+                        self._schema_done = schema
+                break
+            except Exception:
+                if attempt:
+                    raise
+                time.sleep(0.3)                                     # another worker is creating the same tables
+        if self.app.shared:                                         # <shared_code>: functions every page can call
+            scope = dict(self.base_ns, _w=lambda text: None)
+            before = set(scope)
+            for code in self.app.shared:
+                exec(code, scope)
+            for key in set(scope) - before:
+                self.base_ns[key] = scope[key]
+
+    # -- the hooks of Site -----------------------------------------------------------------------------------------
+    def has_layout(self):
+        return "default" in self.app.layouts
+
+    def has_jobs(self):
+        return bool(self.app.jobs)
+
+    def inside(self, name):
+        app = self.app
+        hit = app.partials.get(name) or app.layouts.get(name)
+        if hit is None:
+            raise TemplateError("%s: there is no partial or layout named %r (known: %s)" % (
+                self.display, name, ", ".join(sorted(list(app.partials) + list(app.layouts))) or "none"))
+        return hit
+
+    def load(self, page):
+        return page.code
+
+    def special_page(self, name):
+        if name == "_error.pyp":
+            return self.app.error_pages.get("any")
+        m = re.fullmatch(r"_(\d+)\.pyp", name)
+        return self.app.error_pages.get(int(m.group(1))) if m else None
+
+    def page_defaults(self, ns, page):
+        app = self.app
+        layout = getattr(page, "layout", "default")
+        if layout in ("none", "", None) or layout not in app.layouts:
+            layout = None
+        ns["layout"] = layout
+        ns["page_title"] = ns["title"] = getattr(page, "title", "") or ""
+
+    def source_for(self, filename):
+        hit = self.app.sources.get(filename)
+        return (hit[0], hit[1], hit[2]) if hit else None
+
+    def _job_module(self, name):
+        code = self.app.jobs.get(name)
+        if code is None:
+            raise ValueError("no background job named %r" % name)
+        return _JobCode(self, code)
+
+    # -- requests ----------------------------------------------------------------------------------------------------
+    def serve_asset(self, req, address, data, ctype):
+        etag = '"%s"' % hashlib.sha1(data).hexdigest()[:16]
+        headers = {"content-type": ctype + ("; charset=utf-8" if ctype.startswith(_TEXTY) else ""), "etag": etag,
+                   "cache-control": "public, max-age=60"}
+        if req.headers.get("if-none-match") == etag:
+            return 304, {"etag": etag}, b""
+        if len(data) >= 512 and self.gzip and "gzip" in req.headers.get("accept-encoding", "") and ctype.startswith(_TEXTY):
+            return 200, dict(headers, **{"content-encoding": "gzip", "vary": "Accept-Encoding"}), gzip.compress(data, 6, mtime=0)
+        return 200, headers, data
+
+    def _handle(self, req):
+        self._fresh()
+        if self.load_error and self.debug:
+            body = "<!doctype html><title>Error</title><body style='font:14px monospace;padding:1em'><h2 style='color:#b00'>" \
+                   "The app file has an error</h2><pre>%s</pre><p>Fix it and reload: nyx picks up the change by itself. " \
+                   "Until then the previous version keeps running.</p>" % _escape(self.load_error)
+            return 500, {"content-type": "text/html; charset=utf-8"}, body.encode()
+        if req.method in ("POST", "PUT", "PATCH", "DELETE") and not self.cross_origin and self.cross_site(req):
+            return self.error_page(req, 403, "Cross-site request blocked")
+        if self.metrics_address or self.health_address:
+            hit = self.metrics_response(req)
+            if hit:
+                return hit
+        app = self.app
+        parts = [p for p in req.path.split("/") if p]
+        method = "GET" if req.method == "HEAD" else req.method
+        best, allowed = None, set()
+        for route in app.routes:
+            params = route.match(parts)
+            if params is None:
+                continue
+            if method not in route.methods:
+                allowed |= route.methods
+                continue
+            if best is None or route.rank < best[0].rank:
+                best = (route, params)
+        if best:
+            return self.run_page(req, best[0], best[1])
+        asset = app.assets.get("/" + "/".join(parts))
+        if asset and req.method in ("GET", "HEAD"):
+            req.route = "(assets)"
+            return self.serve_asset(req, "/" + "/".join(parts), asset[0], asset[1])
+        if allowed:
+            return 405, {"allow": ", ".join(sorted(allowed | {"HEAD"} if "GET" in allowed else allowed)), "content-type": "text/plain"}, b"Method Not Allowed"
         return self.error_page(req, 404)
 
 
@@ -1358,14 +2773,19 @@ def _response(status, headers, body, head_only, keep):
 # ── bodies that are not just bytes: big files, streams, server-sent events, websockets ──────────────────────────
 class _Body:
     """A response that is written by itself.  write() returns whether the connection may be kept alive."""
+    kind, length = "stream", None                       # for the metrics: what it is, and how many bytes (if known)
+
     async def write(self, srv, reader, writer, req, status, headers, head_only, keep):
         raise NotImplementedError
 
 
 class FileBody(_Body):
     """Part of a file, sent straight from disk (sendfile).  Big videos, downloads, Range requests."""
+    kind = "file"
+
     def __init__(self, path, start, end):
         self.path, self.start, self.end = path, start, end
+        self.length = end - start + 1
 
     async def write(self, srv, reader, writer, req, status, headers, head_only, keep):
         n = self.end - self.start + 1
@@ -1461,7 +2881,8 @@ class Hub:
     # in order, so all of them (and all their clients) see the messages in the same order
     def start_bus(self):
         db = self.site.db
-        db.script("CREATE TABLE IF NOT EXISTS nyx_events (id %s, channel VARCHAR(190), data TEXT, ts DOUBLE PRECISION)" % db.pk)
+        with db.schema_lock():
+            db.script("CREATE TABLE IF NOT EXISTS nyx_events (id %s, channel VARCHAR(190), data TEXT, ts DOUBLE PRECISION)" % db.pk)
         self.last_id = db.value("SELECT COALESCE(MAX(id), 0) FROM nyx_events") or 0
         self.loop, self.wake = asyncio.get_running_loop(), asyncio.Event()
         self.bus = True
@@ -1493,6 +2914,7 @@ class Hub:
 
 
 class SSEBody(_Body):
+    kind = "sse"
     """Server-sent events: the browser's EventSource gets every message published to the channel(s).  No thread is
     used while the connection waits."""
     def __init__(self, channels, first=()):
@@ -1620,6 +3042,7 @@ class WebSocket:
 
 
 class WSBody(_Body):
+    kind = "websocket"
     def __init__(self, on_open, on_message, on_close, session, user, max_size):
         self.on_open, self.on_message, self.on_close = on_open, on_message, on_close
         self.session, self.user, self.max_size = session, user, max_size
@@ -1807,7 +3230,9 @@ class Server:
         peer = writer.get_extra_info("peername")
         ip = peer[0] if peer else ""
         https = writer.get_extra_info("sslcontext") is not None
-        req = None
+        req, metrics = None, site.metrics
+        metrics.connections += 1
+        metrics.connections_total += 1
         try:
             while True:
                 try:
@@ -1848,6 +3273,8 @@ class Server:
                     writer.write(_response(400, {}, b"Bad Request", False, False))
                     break
                 req = Request(method, target, headers, body, ip, https, bodyfile)
+                metrics.in_flight += 1
+                started = time.perf_counter()
                 try:
                     if self.pool is None:                       # --threads 0: run pages right here (fastest, may block)
                         status, hdrs, out = site.handle(req)
@@ -1856,10 +3283,18 @@ class Server:
                 except Exception:
                     traceback.print_exc()
                     status, hdrs, out = 500, {"content-type": "text/plain"}, b"Internal Server Error"
+                metrics.in_flight -= 1
+                metrics.record(method, status, time.perf_counter() - started, req.route, len(body),
+                               len(out) if isinstance(out, (bytes, bytearray)) else (out.length or 0))
+                req.cleanup()                                   # uploads the page did not .save() are deleted now
                 if site.log:
                     print("%s %s %s %d" % (ip, method, target, status), flush=True)
                 if isinstance(out, _Body):
-                    keep = await out.write(self, reader, writer, req, status, hdrs, method == "HEAD", keep)
+                    metrics.streams[out.kind] += 1
+                    try:
+                        keep = await out.write(self, reader, writer, req, status, hdrs, method == "HEAD", keep)
+                    finally:
+                        metrics.streams[out.kind] -= 1
                 else:
                     writer.write(_response(status, hdrs, out, method == "HEAD", keep))
                 await writer.drain()
@@ -1870,6 +3305,7 @@ class Server:
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:
+            metrics.connections -= 1
             if req is not None:
                 req.cleanup()
             try:
@@ -1879,7 +3315,16 @@ class Server:
 
 
 async def _serve(site, sock, threads, ssl_ctx, bus=False, jobs=True):
-    server = Server(site, threads)
+    site.metrics.pid = os.getpid()                                      # (workers were forked: each has its own)
+    for attempt in range(4):                                            # several processes may create the same tables at once
+        try:
+            site.startup()
+            break
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(0.3 + 0.5 * (os.getpid() % 7) / 7)
+    server = site.server = Server(site, threads)
     srv = await asyncio.start_server(server.connection, sock=sock, ssl=ssl_ctx, limit=65536, backlog=2048)
     stop, stop_jobs = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
@@ -1889,16 +3334,30 @@ async def _serve(site, sock, threads, ssl_ctx, bus=False, jobs=True):
         except (NotImplementedError, RuntimeError, ValueError):
             pass
     bus_task = None
+    watch_task = asyncio.ensure_future(site.metrics.watch())            # event loop delay + CPU, once per second
+    publish_task = None
     if bus:
         site.hub.start_bus()
         bus_task = asyncio.ensure_future(site.hub.bus_loop(server))
-    if jobs and os.path.isdir(os.path.join(site.root, "_jobs")):
+
+        async def share_metrics():                                      # workers/servers show their numbers to each other
+            while True:
+                try:
+                    await loop.run_in_executor(None, site.metrics.publish)
+                except Exception:
+                    pass
+                await asyncio.sleep(5)
+        publish_task = asyncio.ensure_future(share_metrics())
+    if jobs and site.has_jobs():
         site.tables()
         site.jobs.start(stop_jobs)
     try:
         await stop.wait()
     finally:
         stop_jobs.set()
+        watch_task.cancel()
+        if publish_task:
+            publish_task.cancel()
         if bus_task:
             bus_task.cancel()
         srv.close()
@@ -1930,9 +3389,189 @@ _STARTER = {
 }
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="nyx", description="One-file PHP-style web framework (stdlib only).")
-    ap.add_argument("site", nargs="?", default="www", help="folder with the pages (default: ./www)")
+_STARTER_APP = """<application name="My first nyx app" version="1.0">
+
+    <configuration>
+
+        <!-- Uses PostgreSQL when DATABASE_URL is set and reachable, otherwise the SQLite file. -->
+        <database postgres_url="${DATABASE_URL}" sqlite_file="app.db">
+
+            <table name="notes">
+                <column name="text"        type="text"      required="yes" />
+                <column name="created_at"  type="timestamp" />
+            </table>
+
+        </database>
+
+    </configuration>
+
+
+    <stylesheet>
+        body     { font: 16px/1.5 system-ui, sans-serif; margin: 0; }
+        nav      { background: #222; padding: 0.6em 1em; }
+        nav a    { color: white; margin-right: 1em; text-decoration: none; }
+        main     { max-width: 40em; margin: 1.5em auto; padding: 0 1em; }
+        .note    { border-bottom: 1px solid #ddd; padding: 0.4em 0; }
+    </stylesheet>
+
+
+    <script>
+        document.addEventListener("submit", function (event) {
+            var box = event.target.querySelector("[name=text]");
+            if (box && !box.value.trim()) { event.preventDefault(); box.focus(); }
+        });
+    </script>
+
+
+    <layout>
+        <!doctype html>
+        <html>
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title><show value="page_title or application_name" /></title>
+                <include_stylesheet />
+            </head>
+            <body>
+                <nav>
+                    <a href="/">Notes</a>
+                    <a href="/about">About</a>
+                </nav>
+                <main>
+                    <show raw="page_content" />
+                </main>
+                <include_script />
+            </body>
+        </html>
+    </layout>
+
+
+    <page address="/" title="Notes">
+
+        <logic>
+            if request_method == "POST":
+                text = form_fields.get("text", "").strip()
+                if text:
+                    database["notes"].add(text=text, created_at=time.time())
+                redirect_to("/")
+
+            notes = database["notes"].find(order_by="id DESC", limit=50)
+        </logic>
+
+        <content>
+            <h1>Notes</h1>
+
+            <form method="post">
+                <input name="text" placeholder="Write something" autofocus>
+                <button>Add</button>
+            </form>
+
+            <repeat for="note" in="notes">
+                <div class="note"><show value="note.text" /></div>
+            <when_empty />
+                <p>Nothing here yet.</p>
+            </repeat>
+        </content>
+
+    </page>
+
+
+    <page address="/about" title="About">
+
+        <content>
+            <h1>About</h1>
+            <p>This whole app is the single file you are looking at. Edit it and reload the page.</p>
+        </content>
+
+    </page>
+
+</application>
+"""
+
+
+def _tls_context(a, site, embedded):
+    """https from --cert/--key, else from the app's tls_*_file settings, else from the certificate built into a binary."""
+    embedded = embedded or {}
+    if embedded.get("ca_bundle"):                                   # for connections the app makes to other servers
+        folder = tempfile.mkdtemp(prefix="nyx-ca-")
+        path = os.path.join(folder, "ca.pem")
+        with open(path, "wb") as f:
+            f.write(embedded["ca_bundle"])
+        os.environ["SSL_CERT_FILE"] = path
+        atexit.register(shutil.rmtree, folder, True)
+    cert, key = a.cert, a.key
+    if not cert and isinstance(site, AppSite) and site.app.settings.get("tls_certificate_file") and not embedded.get("certificate"):
+        base = os.path.dirname(os.path.abspath(site.app_path or "."))
+        cert = os.path.join(base, site.app.settings["tls_certificate_file"])
+        key = os.path.join(base, site.app.settings.get("tls_private_key_file", "")) if site.app.settings.get("tls_private_key_file") else None
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert, key)
+        return ctx
+    if embedded.get("certificate"):                                 # the files only exist for the moment OpenSSL reads them
+        folder = tempfile.mkdtemp(prefix="nyx-tls-")                # (a private folder: mode 700)
+        try:
+            paths = []
+            for name in ("certificate", "private_key"):
+                p = os.path.join(folder, name + ".pem")
+                with open(p, "wb") as f:
+                    f.write(embedded.get(name) or b"")
+                os.chmod(p, 0o600)
+                paths.append(p)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(paths[0], paths[1] if embedded.get("private_key") else None)
+            return ctx
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+    return None
+
+
+def _literal(data):
+    """bytes -> Python source that gives the bytes back (compressed, base64, wrapped)."""
+    text = base64.b64encode(zlib.compress(data, 9)).decode()
+    rows = "\n".join('    "%s"' % text[i:i + 96] for i in range(0, len(text), 96))
+    return "_unpack(\n%s\n)" % rows
+
+
+def make_bundle(app_file, certificate=None, private_key=None, ca_bundle=None):
+    """-> the text of ONE python file: this nyx.py with the app (and optional TLS files) inside.  Used by --bundle and build.py."""
+    with open(app_file, encoding="utf-8") as f:
+        text = f.read().replace("\r\n", "\n")
+    parse_app(text, app_file)                                       # refuse to bundle an app with errors
+    with open(os.path.abspath(__file__), encoding="utf-8") as f:
+        code = f.read()
+    tail = 'if __name__ == "__main__":\n    sys.exit(main())'
+    if tail not in code:
+        raise ValueError("this copy of nyx.py has no standard ending, it cannot be bundled")
+    parts = {"app": text.encode("utf-8")}
+    for key, path in (("certificate", certificate), ("private_key", private_key), ("ca_bundle", ca_bundle)):
+        if path:
+            with open(path, "rb") as f:
+                parts[key] = f.read()
+    items = "".join('    "%s": %s,\n' % (k, _literal(v)) for k, v in parts.items())
+    embedded = ("_unpack = lambda text: zlib.decompress(base64.b64decode(text))\n\n"
+                "EMBEDDED = {\n%s}\n\n\nif __name__ == \"__main__\":\n    sys.exit(main(embedded=EMBEDDED))" % items)
+    return code.replace(tail, embedded)
+
+
+def _bundle(app_file, output=None):
+    try:
+        out = make_bundle(app_file)
+    except (ValueError, OSError, TemplateError) as ex:
+        sys.stderr.write("%s\n" % ex)
+        return 2
+    target = output or os.path.splitext(app_file)[0] + ".py"
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(out)
+    print("wrote %s (%d KB)  -  run: python %s" % (target, len(out) // 1024, target))
+    return 0
+
+
+def main(argv=None, embedded=None):
+    ap = argparse.ArgumentParser(prog="nyx", description="One-file web framework (stdlib only).")
+    ap.add_argument("site", nargs="?", default=None, help="an app file (app.nyx) or a folder with pages (default: the only .nyx file here, else ./www)")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0 = all)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--threads", type=int, default=min(32, (os.cpu_count() or 1) + 4), help="threads running pages (0 = on the event loop: fastest, but a slow page blocks all)")
@@ -1943,34 +3582,75 @@ def main(argv=None):
                     help="share publish() between workers/servers through the database (default: on with --workers > 1)")
     ap.add_argument("--cert", help="TLS certificate file (with --key: serve HTTPS)")
     ap.add_argument("--key", help="TLS private key file")
+    ap.add_argument("--no-tls", action="store_true", help="serve plain http even if the app has a certificate (behind a proxy)")
+    ap.add_argument("--metrics-address", metavar="PATH", help="serve the runtime metrics as JSON here, e.g. /metrics")
+    ap.add_argument("--health-address", metavar="PATH", help="serve a health check here, e.g. /health")
+    ap.add_argument("--metrics-token", help="require this token for the metrics address")
     ap.add_argument("--debug", action=argparse.BooleanOptionalAction, default=None,
                     help="show errors in the browser (default: only when listening on localhost)")
     ap.add_argument("--log", action="store_true", help="print one line per request")
     ap.add_argument("--trust-proxy", action="store_true", help="believe X-Forwarded-For/-Proto (behind nginx/Caddy)")
     ap.add_argument("--allow-cross-origin", action="store_true", help="do not block POSTs that come from other sites")
-    ap.add_argument("--max-body", type=int, default=10, help="largest request body in MB (forms, JSON)")
-    ap.add_argument("--max-upload", type=int, default=1024, help="largest multipart upload in MB (kept on disk, not in memory)")
+    ap.add_argument("--max-body", type=int, default=None, help="largest request body in MB (forms, JSON; default 10)")
+    ap.add_argument("--max-upload", type=int, default=None, help="largest multipart upload in MB (kept on disk, not in memory; default 1024)")
     ap.add_argument("--no-gzip", action="store_true", help="don't compress text responses")
     ap.add_argument("--flood", type=int, default=0, metavar="N", help="answer 429 above N requests per minute from one address (per worker)")
-    ap.add_argument("--init", action="store_true", help="create SITE with a small starter site and exit")
+    ap.add_argument("--init", action="store_true", help="create SITE (name.nyx = one file, otherwise a folder) with a starter and exit")
+    ap.add_argument("--bundle", metavar="APP.nyx", help="write one self-contained .py file (nyx + your app) and exit")
+    ap.add_argument("-o", "--output", help="with --bundle: the file to write (default: APP.py)")
     ap.add_argument("--version", action="version", version="nyx " + __version__)
     a = ap.parse_args(argv)
+    if a.bundle:
+        return _bundle(a.bundle, a.output)
     if a.init:
-        os.makedirs(a.site, exist_ok=True)
+        target = a.site or "www"
+        if target.endswith(".nyx"):
+            if os.path.exists(target):
+                sys.stderr.write("%s already exists\n" % target)
+                return 2
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(_STARTER_APP)
+            print("created %s  -  run: nyx.py %s" % (target, target))
+            return 0
+        os.makedirs(target, exist_ok=True)
         for name, text in _STARTER.items():
-            p = os.path.join(a.site, name)
+            p = os.path.join(target, name)
             if not os.path.exists(p):
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(text)
-        print("created %s/  -  run: nyx.py %s" % (a.site, a.site))
+        print("created %s/  -  run: nyx.py %s" % (target, target))
         return 0
-    if not os.path.isdir(a.site):
-        sys.stderr.write("no site folder %r (create it with: nyx.py --init %s)\n" % (a.site, a.site))
+    target = a.site
+    if embedded is None and target is None:
+        here = [n for n in sorted(os.listdir(".")) if n.endswith(".nyx")]
+        target = here[0] if len(here) == 1 else "www"
+        if len(here) > 1:
+            sys.stderr.write("more than one .nyx file here (%s): say which one to run\n" % ", ".join(here))
+            return 2
+    if embedded is None and not os.path.exists(target):
+        sys.stderr.write("nothing to serve at %r (create a starter with: nyx.py --init app.nyx)\n" % target)
         return 2
     debug = a.debug if a.debug is not None else a.host in ("127.0.0.1", "localhost", "::1")
-    site = Site(a.site, debug=debug, trust_proxy=a.trust_proxy, max_body=a.max_body * 1024 * 1024, log=a.log,
-                cross_origin=a.allow_cross_origin, max_upload=a.max_upload * 1024 * 1024, gzip=not a.no_gzip, db=a.db)
+    options = dict(debug=debug, trust_proxy=a.trust_proxy, log=a.log, cross_origin=a.allow_cross_origin,
+                   max_body=a.max_body * 1024 * 1024 if a.max_body else None,
+                   max_upload=a.max_upload * 1024 * 1024 if a.max_upload else None, gzip=not a.no_gzip, db=a.db)
+    try:
+        if embedded is not None:
+            site = AppSite("app.nyx", text=embedded["app"].decode("utf-8") if isinstance(embedded["app"], bytes) else embedded["app"], **options)
+        elif os.path.isfile(target):
+            site = AppSite(target, **options)
+        else:
+            for k in ("max_body", "max_upload"):
+                if options[k] is None:
+                    del options[k]
+            site = Site(target, **options)
+    except TemplateError as ex:
+        sys.stderr.write("%s\n" % ex)
+        return 2
     site.flood_limit = a.flood
+    site.metrics_address = a.metrics_address or site.metrics_address
+    site.health_address = a.health_address or site.health_address
+    site.metrics_token = a.metrics_token or site.metrics_token
     try:                                                # many connections need many file descriptors
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1978,12 +3658,20 @@ def main(argv=None):
     except (ImportError, ValueError, OSError):
         pass
     ctx = None
-    if a.cert:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(a.cert, a.key)
+    try:
+        ctx = None if a.no_tls else _tls_context(a, site, embedded)
+    except (OSError, ssl.SSLError, ValueError) as ex:
+        sys.stderr.write("cannot set up https: %s\n" % ex)
+        return 2
     sock = _listen(a.host, a.port)
     children = []
     if a.workers > 1 and hasattr(os, "fork"):
+        try:                                                            # create the tables once, before the workers exist
+            site.startup()
+        except Exception as ex:
+            sys.stderr.write("nyx: could not prepare the database: %s\n" % ex)
+            return 2
+        site.db.close_connection()                                      # no connection may be shared by the forked workers
         for _ in range(a.workers - 1):
             pid = os.fork()
             if pid == 0:
@@ -1991,7 +3679,7 @@ def main(argv=None):
                 break
             children.append(pid)
     if children is not None:
-        print("nyx %s serving %s on %s://%s:%d%s" % (__version__, site.root, "https" if ctx else "http", a.host, a.port,
+        print("nyx %s serving %s on %s://%s:%d%s" % (__version__, site.display if isinstance(site, AppSite) else site.root, "https" if ctx else "http", a.host, a.port,
               "  (debug)" if debug else ""), flush=True)
     try:
         bus = a.bus if a.bus is not None else a.workers > 1

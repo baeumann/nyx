@@ -1,6 +1,7 @@
 name: Tests
 
-# nyx is a single Python file, so there is nothing to build.  This runs the tests
+# nyx is a single Python file, so there is nothing to build for development.  (The native programs are built by build.yml.)
+# This runs the tests
 #   1. with a normal Python on Linux, macOS and Windows, and
 #   2. through the real nython binary (the latest release of baeumann/fancy_nython), which is how nyx is meant to run on a server.
 on:
@@ -28,6 +29,7 @@ jobs:
       - run: python -u tests/test_nyx.py
       - run: python -u tests/test_scale.py
       - run: python -u tests/test_examples.py
+      - run: python -u tests/test_app_format.py
 
   postgres:
     name: postgresql
@@ -52,6 +54,7 @@ jobs:
       - run: pip install "psycopg[binary]"
       - run: python -u tests/test_scale.py
       - run: python -u tests/test_examples.py
+      - run: python -u tests/test_app_format.py
 
   nython:
     name: nython ${{ matrix.name }}
@@ -89,3 +92,4 @@ jobs:
           NYX_RUN="$exe" python -u tests/test_nyx.py
           NYX_RUN="$exe" python -u tests/test_scale.py
           NYX_RUN="$exe" python -u tests/test_examples.py
+          NYX_RUN="$exe" python -u tests/test_app_format.py

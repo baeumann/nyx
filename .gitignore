@@ -4,3 +4,9 @@ nyx.db
 nyx.db-*
 .nyx_secret
 *.pem
+dist/
+build/
+*.db
+*.db-*
+*-data/
+note.out

@@ -148,6 +148,16 @@ def sse_events(s, count, timeout=5):
     return out
 
 
+def leftovers(before, wait=3.0):
+    """New nyx temp files in the temp folder since `before` (waits a moment: other tests' servers share the folder)."""
+    end = time.time() + wait
+    while True:
+        new = [f for f in set(os.listdir(tempfile.gettempdir())) - before if f.startswith(("nyx-body-", "nyx-up-"))]
+        if not new or time.time() > end:
+            return new
+        time.sleep(0.1)
+
+
 class Base(unittest.TestCase):
     extra = ()
     env = None
@@ -246,14 +256,14 @@ class Streaming(Base):
         return out + ("--%s--\r\n" % b).encode(), {"Content-Type": "multipart/form-data; boundary=" + b}
 
     def test_big_upload_goes_through_disk(self):
+        before = set(os.listdir(tempfile.gettempdir()))
         data = os.urandom(6 * 1024 * 1024)
         body, h = self.multipart({"a": "hello"}, {"f": ("../../evil name.bin", data)})
         r, d = self.req("POST", "/up", body, h)
         j = json.loads(d)
         self.assertEqual((r.status, j["size"], j["sha"], j["a"]), (200, len(data), hashlib.sha256(data).hexdigest(), "hello"))
         self.assertEqual(j["name"], "evil_name.bin")                              # safe_name has no path parts
-        left = [f for f in os.listdir(tempfile.gettempdir()) if f.startswith("nyx-body-") or f.startswith("nyx-up-")]
-        self.assertEqual(left, [])                                                # temp files are cleaned up
+        self.assertEqual(leftovers(before), [])                                    # temp files are cleaned up
 
     def test_upload_save_moves_the_file(self):
         data = os.urandom(2 * 1024 * 1024 + 5)
@@ -507,7 +517,7 @@ class Postgres(Base):
     @classmethod
     def setUpClass(cls):
         con = nyx.DB(PG)
-        for t in ("nyx_users", "nyx_cache", "nyx_rate", "nyx_jobs", "nyx_events", "items"):
+        for t in ("nyx_users", "nyx_cache", "nyx_rate", "nyx_jobs", "nyx_events", "nyx_metrics", "items"):
             con.script("DROP TABLE IF EXISTS %s" % t)
         super().setUpClass()
 
@@ -528,7 +538,7 @@ class PostgresWorkers(Workers):
     @classmethod
     def setUpClass(cls):
         con = nyx.DB(PG)
-        for tb in ("nyx_users", "nyx_cache", "nyx_rate", "nyx_jobs", "nyx_events", "items"):
+        for tb in ("nyx_users", "nyx_cache", "nyx_rate", "nyx_jobs", "nyx_events", "nyx_metrics", "items"):
             con.script("DROP TABLE IF EXISTS %s" % tb)
         super().setUpClass()
 

@@ -1,21 +1,282 @@
 # nyx
 
-A web framework in **one Python file** (`nyx.py`, standard library only). A site is a folder: every `.pyp` file is a
-page, every other file is served as it is. A page is a little Python on top and HTML below, with `{{ }}` for values.
-It runs with normal Python or with [nython](https://github.com/baeumann/fancy_nython), so a server needs one binary and
-one folder, no Docker, no `pip`.
+A web framework in **one Python file** (`nyx.py`, standard library only), and a web app in **one file** too.
 
-Version 3 adds what bigger sites need, still in that one file: **accounts and roles, video streaming (Range requests),
-big uploads, live updates (server-sent events and WebSockets), PostgreSQL, several workers or servers sharing one state,
-a shared cache, rate limits and background jobs.** Two complete example sites show it: a Reddit-style forum and a
-video site with live chat (`examples/`).
+* **While you build**: `python nyx.py app.nyx`. One readable file with the pages, CSS, JavaScript, database layout and
+  settings of your app. Save, reload the browser, done. No build step.
+* **When you ship**: `python build.py app.nyx` turns framework, app and https certificates into **one native program**
+  (compiled with Nuitka). Nobody can edit the app on the server, and it starts without Python.
+* **Always on**: [runtime metrics](#runtime-metrics) (requests per second, latency, errors, memory, database...) that
+  cost about one microsecond per request, available to your app as `runtime_metrics` and to monitoring tools at `/metrics`.
+* **Database handled for you**: PostgreSQL when it is there, a SQLite file when it is not. Tables are declared in the
+  app file; you read and write with `database["notes"].add(...)`.
+
+It runs with normal Python or with [nython](https://github.com/baeumann/fancy_nython). Older sites made of a folder of
+`.pyp` pages still work and are described [further down](#a-page-folder-sites).
+
+Version 3 added what bigger sites need: **accounts and roles, video streaming (Range requests), big uploads, live updates
+(server-sent events and WebSockets), PostgreSQL, several workers or servers sharing one state, a shared cache, rate limits
+and background jobs.** Version 3.1 adds the single-file apps, the native build, the metrics and the managed database.
 
 ```console
-$ nython nyx.py --init mysite        # or: python nyx.py --init mysite
-$ nython nyx.py mysite               # http://127.0.0.1:8000
+$ python nyx.py --init app.nyx       # a small starter app
+$ python nyx.py app.nyx              # http://127.0.0.1:8000
+$ python build.py app.nyx            # dist/app, one native program
 ```
 
-## A page
+## One file: `.nyx` apps
+
+An app is XML-like text with long names and blank lines between the parts. Python and HTML are written as they are
+(no `&lt;` escaping), CSS and JavaScript sit in the same file. A complete small app (`nyx.py --init app.nyx` writes a slightly longer one):
+
+```xml
+<application name="My first nyx app" version="1.0">
+
+    <configuration>
+
+        <!-- Uses PostgreSQL when DATABASE_URL is set and reachable, otherwise the SQLite file. -->
+        <database postgres_url="${DATABASE_URL}" sqlite_file="app.db">
+
+            <table name="notes">
+                <column name="text"        type="text"      required="yes" />
+                <column name="created_at"  type="timestamp" />
+            </table>
+
+        </database>
+
+    </configuration>
+
+
+    <stylesheet>
+        body { font: 16px/1.5 system-ui, sans-serif; }
+    </stylesheet>
+
+
+    <layout>
+        <!doctype html>
+        <html>
+            <head><title><show value="page_title or application_name" /></title><include_stylesheet /></head>
+            <body><show raw="page_content" /><include_script /></body>
+        </html>
+    </layout>
+
+
+    <page address="/" title="Notes">
+
+        <logic>
+            if request_method == "POST":
+                database["notes"].add(text=form_fields["text"], created_at=time.time())
+                redirect_to("/")
+
+            notes = database["notes"].find(order_by="id DESC", limit=50)
+        </logic>
+
+        <content>
+            <form method="post"><input name="text"> <button>Add</button></form>
+
+            <repeat for="note" in="notes">
+                <p><show value="note.text" /></p>
+            <when_empty />
+                <p>Nothing here yet.</p>
+            </repeat>
+        </content>
+
+    </page>
+
+</application>
+```
+
+### The parts of a file
+
+`<configuration>` must come first. Everything else can be in any order; several `<stylesheet>` / `<script>` parts are
+joined (and served as `/assets/app.css` and `/assets/app.js`, linked automatically).
+
+| Part | What it is |
+|---|---|
+| `<configuration>` | settings and the database (see below) |
+| `<database_schema>` | plain SQL run at start, if you prefer SQL to `<table>` (`{auto_id}` is the right id column for the database) |
+| `<shared_code>` | Python functions every page can call |
+| `<stylesheet>`, `<script>` | CSS and JavaScript of the whole app |
+| `<layout name="...">` | the frame around a page (`name` defaults to `default`); `<show raw="page_content" />` marks the place of the page |
+| `<partial name="...">` | a piece of HTML you include with `<include partial="name" key="expression" />` |
+| `<page address="/users/{user_id}">` | a page: `<logic>` (Python) and `<content>` (HTML). Attributes: `methods="GET POST"` (default), `title`, `layout="name"` or `"none"`, `requires_login="yes"`, `requires_role="admin"` |
+| `<action address="...">` | like a page, only `<logic>`; it answers itself (`respond_with_json(...)`, `redirect_to(...)`) |
+| `<error_page status="404">` | the page shown for an error (`status="any"` for all others) |
+| `<live_connection address="...">` | a WebSocket: `<when_opened>`, `<when_message_received>`, `<when_closed>` with the variables `connection` and `message` |
+| `<event_stream address="..." channel="expression" />` | server-sent events for everybody who is subscribed to the channel |
+| `<background_job name="...">` | work done in the background, started with `background_jobs.add("name", key=value)`; the values are variables inside |
+| `<asset address="/robots.txt">` | a small file served as it is (`encoding="base64"` for binary) |
+
+Addresses: `/users/{user_id}` matches one part (read it with `route_parameters["user_id"]`), `/files/{path...}` matches
+the rest. `/users/me` wins over `/users/{user_id}`. A page that exists only for POST answers a GET with 405.
+
+### Tags inside `<content>`, `<layout>` and `<partial>`
+
+Values are Python expressions, written as attributes.
+
+| Tag | Does |
+|---|---|
+| `<show value="expression" />` | prints the value, **escaped** |
+| `<show raw="expression" />` | prints it as it is (only for HTML you trust) |
+| `<if condition="...">` ... `<otherwise_if condition="..." />` ... `<otherwise />` ... `</if>` | choices |
+| `<repeat for="item" in="items">` ... `<when_empty />` ... `</repeat>` | loop, with an optional text for "no items" (`for="a, b"` unpacks pairs) |
+| `<set name="total" value="price * 3" />` | a variable |
+| `<include partial="name" key="expression" />` | a partial; the attributes are its variables |
+| `<comment>` ... `</comment>` | never sent to the browser |
+| `<include_stylesheet />`, `<include_script />` | where the app CSS/JS are linked (left out: nyx adds them before `</head>` / `</body>`) |
+
+Mistakes are reported with the line in the app file: `app.nyx:41: </if> closes nothing`, and a Python error in a page shows
+the line of your `.nyx` file in the browser (in debug mode).
+
+### Names you can use in a page
+
+`request`, `request_method`, `route_parameters`, `query_parameters`, `form_fields`, `uploaded_files`, `current_user`,
+`database`, `accounts`, `shared_cache`, `background_jobs`, `runtime_metrics`, `publish_message(channel, data)`,
+`limit_requests(key, limit, per_seconds)`, `require_login()`, `redirect_to(address)`, `stop_with_error(status, text)`,
+`respond_with_text/json/file/stream(...)`, `server_sent_events(channel)`, `open_websocket(...)`, `set_header`,
+`set_status`, `set_cookie`, `escape_html`, `page_title`, `page_content`, `application_name`. The short names of the
+folder sites (`db`, `cache`, `auth`, `user`, `abort`, ...) work too. Database rows allow `row.title` as well as `row["title"]`.
+
+### The database, handled for you
+
+nyx opens the database, decides which one to use, creates the tables, adds columns that are new and gives your code one
+object, `database`. The configuration is the first thing in the file:
+
+```xml
+<configuration>
+
+    <database postgres_url="${DATABASE_URL}" sqlite_file="app.db" require_postgres="no">
+
+        <table name="posts">
+            <column name="title"    type="short_text" length="200" required="yes" />
+            <column name="body"     type="text" />
+            <column name="score"    type="whole_number" default="0" />
+            <column name="created"  type="timestamp" />
+            <index columns="created" />
+        </table>
+
+    </database>
+
+</configuration>
+```
+
+* **Which database**: the command line (`--db`) or `NYX_DB` first, then `postgres_url` (`${NAME}` is replaced by the
+  environment variable, so passwords stay out of the file), and **if PostgreSQL is not configured or not reachable, the
+  SQLite file** is used instead, with a clear message in the log (no password in it) and a *degraded* entry in `/health`.
+  Say `require_postgres="yes"` if the app should refuse to start without it. The PostgreSQL driver is optional:
+  `pip install "psycopg[binary]"`.
+* **Tables** (`<table>`) get an `id` column by itself. Types: `text`, `short_text` (`length`, default 255),
+  `whole_number`, `big_number`, `decimal`, `yes_no`, `timestamp` (seconds since 1970, like `time.time()`). Column options:
+  `required`, `default`, `unique`. `<index columns="a, b" unique="yes" />`.
+* **When the file changes**, new tables and new columns are added at the next start. Nothing is ever deleted or changed:
+  removing a column from the file leaves the data alone.
+* **In your code**:
+
+```python
+notes = database["notes"]                                  # or database.table("notes")
+note_id = notes.add(text="Hello")                          # -> the new id
+notes.find(order_by="id DESC", limit=20)                   # all rows        notes.find(author="ann")  filters
+notes.find_one(author="ann")    notes.get(7)    notes.count(author="ann")    notes.exists(author="ann")
+notes.update(7, text="Changed")   notes.remove(7)          # -> True when a row was changed / removed
+```
+
+Column and table names are checked (a typo gives `table notes has no column 'tittle'`), values are always passed as
+parameters, so nothing you put in is ever part of the SQL. For everything else there is plain SQL with `?` placeholders that
+works on both databases: `database.find_all(sql, ...)`, `find_one`, `find_value`, `insert_row`, `change_rows`,
+`run_script`, and `with database.in_transaction():`.
+
+## Runtime metrics
+
+nyx counts what happens in every process, always, with almost no cost: the counting for one request is a few additions on
+the event loop (no locks, no allocation), about **1 microsecond** (measured: 1.1 µs, a request costs 50-100 µs). The work of
+percentiles, memory and CPU is done only when somebody asks.
+
+What is measured: requests (total, per second, in flight, by status class and method), latency (average, p50, p95, p99,
+slowest; p-values are the upper edge of a bucket: 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 ms), the busiest
+addresses (by pattern such as `/users/{user_id}`, never by the visitor's input), bytes, open connections and live streams
+(SSE, WebSocket, files), **event loop delay** (how late the server wakes up: the first sign of a page that blocks),
+waiting requests, database queries (count, average time, slow queries over 250 ms, errors, ping), cache hits, jobs
+waiting or failed, and the system: memory, CPU, threads, open files, load average, free disk.
+
+**In your code**:
+
+```python
+runtime_metrics.current()            # everything as one dictionary
+runtime_metrics.requests_per_second  # the last 10 seconds
+runtime_metrics.history(60)          # per second: {"requests": [...], "errors": [...], "average_ms": [...]}
+runtime_metrics.routes(10)           # the busiest addresses
+runtime_metrics.health()             # {"status": "ok" | "degraded" | "failing", "reasons": [...]}
+runtime_metrics.cluster()            # the sum over all workers (and servers sharing a PostgreSQL)
+```
+
+**For monitoring tools**: switch the addresses on in `<configuration>` (or `--metrics-address /metrics --health-address /health`):
+
+```xml
+<setting name="metrics_address" value="/metrics" />      <!-- JSON; ?format=prometheus; ?show=history; ?show=cluster -->
+<setting name="health_address"  value="/health" />      <!-- 200 for ok and degraded, 503 for failing -->
+<setting name="metrics_token"   value="long-secret" />  <!-- optional: Authorization: Bearer ... or ?token=... -->
+```
+
+*Health* is **degraded** (the app still serves) when PostgreSQL was wanted but SQLite is used, the database answers slowly,
+the event loop was blocked for 250 ms, more than 5% of the last minute's requests failed, requests wait for a free
+thread, p95 is above 2.5 s, the disk is nearly full, or background jobs failed for good; it is **failing** when the database
+does not answer. With `--workers N` every worker shares its numbers through the database every 5 seconds, `cluster()`
+and `/metrics?show=cluster` add them up.
+
+`examples/metrics_dashboard.nyx` is a live dashboard built on it: tiles, a 60 second chart, the busiest addresses, a health
+badge and a traffic generator (~120 lines of Python and HTML plus the page design). Start it, press *Start*, watch.
+
+## One native program
+
+```console
+$ pip install nuitka                          # and a C compiler; Linux also: apt install patchelf
+$ python build.py examples/forum.nyx          # -> dist/forum (one file, no Python needed to run it)
+$ python build.py examples/forum.nyx --self-signed myshop.example.com
+$ python build.py app.nyx --certificate server.pem --private-key server.key --name shop
+$ ./dist/shop --port 443
+```
+
+`build.py` (readable top to bottom, six numbered steps) checks the tools and your app, collects the certificates, writes
+framework + app + certificates into one Python file, compiles it with Nuitka, puts the result into `dist/` and **starts it
+once to test it** (over https, comparing the certificate it serves with the one you gave).
+
+* **Altering it**: the program has no `.nyx` file and no Python source next to it, the app is compiled in and is not
+  re-read. That stops casual changes. Someone with enough skill can still take strings out of any program or replace the
+  whole file, so give the program its own system user and make the folder read-only as well.
+* **https is built in**: pass `--certificate` and `--private-key` (or `--self-signed HOST` for tests), or name them in
+  the app (`tls_certificate_file`, `tls_private_key_file` in `<configuration>`, relative to the app file). The program then
+  serves https by itself; `--no-tls` switches that off behind a proxy that does https. The certificate and key are stored
+  compressed in the program and exist as files only for the moment OpenSSL reads them (in a private folder). A key inside a
+  program can be dug out by a determined person: for high value keys keep them outside and use a proxy. **A certificate
+  runs out** (Let's Encrypt after 90 days, others after one or two years) and the one in the program does not renew itself:
+  build a new version before it does. For public sites with short-lived certificates, Caddy in front (`--no-tls`) is the
+  easier way; the built-in certificate is for internal servers, appliances and long-lived certificates. **Trusted
+  authorities** (for connections your app makes to other servers) are taken from the build computer and built in too
+  (`--ca-bundle FILE`, `--no-ca-bundle`).
+* **What the program is, and is not, faster at** (measured on the 2-core sandbox, forum example, `--threads 0`, 3 runs):
+  static files and framework work about the same as with Python (-5%), pages made of templates are **about 20% slower**
+  (7,000 against 9,000 requests per second), start takes 0.4 s against 0.1 s. The reason: Nuitka compiles nyx itself, but
+  the code of your pages is turned into Python bytecode at run time and keeps running in the interpreter, and calls
+  from the interpreter into compiled functions are a little slower than between interpreted ones. So the reasons to build
+  are **delivery** (one file, no Python, no source to edit on the server, certificates inside), not speed. For more speed use
+  `--workers`, `--threads 0` and caching (`shared_cache.remember`). Compiling the pages themselves ahead of time is
+  possible later, but not done.
+* **Same options as always**: `--port`, `--host`, `--workers`, `--db`, `--log`, `--metrics-address`...
+* **A native program runs only on the kind of computer that built it.** `.github/workflows/build.yml` builds Linux, macOS
+  and Windows versions on GitHub (tag `v*` or run it by hand) and keeps them as downloads.
+* **Options**: `--lto` (a few percent faster, a longer build), `--folder` (a folder instead of one file: starts faster),
+  `--jobs N`, `--no-test`, `--keep-build-files`. PostgreSQL works in the program when `psycopg` was installed on the build
+  computer (the build includes it then).
+* `python nyx.py --bundle app.nyx` makes **one Python file** (nyx + app, compressed) that runs with any Python or nython:
+  the middle way when you do not want to compile.
+
+Use `python nyx.py app.nyx` while you develop. A Nuitka build takes minutes, a restart of the Python version takes no time
+at all.
+
+## A page (folder sites)
+
+The older way: a folder where every `.pyp` file is a page. Everything below this line is about folder sites; the database,
+cache, jobs, accounts, live updates and workers work the same in `.nyx` apps.
 
 `www/index.pyp`:
 
@@ -261,15 +522,21 @@ example.com {
 
 ## Examples
 
-* `examples/reddit`: boards, posts, threaded comments, votes, user pages, hot/new front page (cached for 10 s),
-  live new comments through SSE, login and sign-up, rate limits. About 330 lines in total, works on sqlite and PostgreSQL.
-* `examples/tube`: upload (streamed to disk), watch page with seeking, view counts, **live chat per video over
-  WebSockets** for logged-in users.
+All of them are single `.nyx` files in `examples/`.
+
+* `forum.nyx` ("Corkboard"): boards, posts, threaded comments, votes, user pages, hot/new front page (cached for 10 s),
+  live new comments through server-sent events, accounts, rate limits. Works on SQLite and on PostgreSQL.
+* `video_site.nyx` ("Reelhouse"): upload (streamed to disk), watch page with seeking, view counts, **live chat per video
+  over WebSockets** for logged-in users.
+* `metrics_dashboard.nyx` ("Pulse"): the [runtime metrics](#runtime-metrics) live, with a traffic generator.
 
 ```console
-$ python nyx.py examples/reddit        # then open http://127.0.0.1:8000
-$ python nyx.py examples/tube --max-upload 4096
+$ python nyx.py examples/forum.nyx             # then open http://127.0.0.1:8000
+$ python nyx.py examples/video_site.nyx        # videos are kept in ./video-data (or $VIDEO_DATA)
+$ python nyx.py examples/metrics_dashboard.nyx
 ```
+
+The names (Corkboard, Reelhouse, Pulse) and designs are made up for these examples.
 
 ## What this is not
 
@@ -297,12 +564,16 @@ connections, and with several workers and a PostgreSQL behind a load balancer yo
 ## Running it
 
 ```console
-$ nython nyx.py [SITE] [--host 0.0.0.0] [--port 8000]
-                [--cert cert.pem --key key.pem]      # HTTPS
+$ nython nyx.py [APP.nyx | SITE-FOLDER] [--host 0.0.0.0] [--port 8000]
+                [--cert cert.pem --key key.pem] [--no-tls]      # HTTPS
+                [--metrics-address /metrics] [--health-address /health] [--metrics-token T]
+                [--bundle APP.nyx [-o out.py]]       # one Python file with the app inside
                 [--threads N]  [--workers N|auto]  [--db sqlite-file-or-postgres://...]  [--bus | --no-bus]
                 [--debug | --no-debug] [--log] [--trust-proxy] [--allow-cross-origin]
                 [--max-body MB] [--max-upload MB] [--no-gzip] [--flood N]
 ```
+
+Without a name, nyx runs the only `.nyx` file in the folder, or `./www`.
 
 * **Debug**: errors with the template line are shown in the browser, but only when listening on localhost (the
   default) unless you say `--debug`. On a public address you get a plain 500 page.
@@ -351,27 +622,30 @@ treat them as a rough guide and measure your own pages.
 
 ## Building
 
-There is nothing to build: `nyx.py` is the program, and nython (one binary, no Python installed) runs it. Put
-`nython` and `nyx.py` plus your site folder on the server and start it, for example from systemd:
-`ExecStart=/usr/local/bin/nython /srv/nyx.py /srv/site --port 8080`.
+See [One native program](#one-native-program). `python build.py app.nyx` is the whole build. For development there is
+nothing to build: `nyx.py` is the program, and nython (one binary, no Python installed) can run it.
 
-I did not make a standalone `nyx` binary on purpose: a compiled binary only contains the Python modules it was built
-with, so a page doing `import random` or `import csv` could fail. nython bundles the standard library and installs
-other packages on demand, which is what pages need.
-
-`.github/workflows/test.yml` runs the tests on Linux, macOS and Windows with a normal Python, and again through the
-latest nython release on all three.
+`.github/workflows/test.yml` runs the tests on Linux, macOS and Windows with a normal Python, once on PostgreSQL and again
+through the latest nython release. `build.yml` builds the example apps into native programs on all three systems.
 
 ## Tests
 
 ```console
 $ python tests/test_nyx.py                 # template compiler + a real server over HTTP (25 tests)
 $ python tests/test_scale.py               # Range, gzip, uploads, SSE, WebSockets, accounts, jobs, workers (35 tests)
-$ python tests/test_examples.py            # the two example sites end to end (8 tests)
+$ python tests/test_examples.py            # the forum and the video site end to end (8 tests)
+$ python tests/test_app_format.py          # .nyx format, errors, database, metrics, bundling (33 tests)
 $ NYX_TEST_PG=postgresql://user:pw@host/db python tests/test_scale.py    # the same on PostgreSQL
 $ NYX_RUN="nython" python tests/test_nyx.py    # any of them through nython
 $ python tests/bench.py http://127.0.0.1:8000/ 5 32
 ```
+
+## Coming from nyx 3.0
+
+Nothing breaks. New: `.nyx` apps, `build.py`, metrics, `database[...]`, the SQLite fallback for a PostgreSQL that is not
+reachable (it used to be an error: see the log and `/health`), `--max-body` / `--max-upload` defaults now come from the app's
+settings. Rows are `Row` objects (a dict that also allows `row.title`). The example folders `examples/reddit` and
+`examples/tube` became `examples/forum.nyx` and `examples/video_site.nyx`.
 
 ## Coming from nyx 2.x
 
