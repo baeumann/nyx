@@ -272,6 +272,15 @@ once to test it** (over https, comparing the certificate it serves with the one 
   `:=` at the top level, `match`. Everything else is rewritten so that each variable of a page is looked up in the page's
   namespace exactly as before (`tests/test_app_format.py`, class `AheadOfTime`, runs page code both ways and compares).
   `--no-compile-pages` keeps all page text in the program, for finding problems.
+* **Measure it on your own computer**: `python benchmark.py examples/forum.nyx --build` builds the native program and
+  then runs the app both ways (`python nyx.py` and the program), side by side, each with its own empty database, with
+  the same load on every address, several times in turns. It prints requests per second and how long a request took
+  (median and 99th percentile) and the difference in percent. With a program you built already:
+  `python benchmark.py examples/forum.nyx --native dist/forum`. `--paths`, `--seconds`, `--runs`, `--connections`,
+  `--load-processes` (more processes that send requests, on a computer with many cores), `--threads`, `--workers`,
+  `--runner nython` (to measure nython instead of Python) and `--json FILE` change what is measured. The forum
+  example is filled with posts and comments first, so its pages have something to show. The load generator is Python
+  too and runs on the same computer: close other programs and run it twice.
 * **Same options as always**: `--port`, `--host`, `--workers`, `--db`, `--log`, `--metrics-address`...
 * **A native program runs only on the kind of computer that built it.** `.github/workflows/build.yml` builds Linux, macOS
   and Windows versions on GitHub (tag `v*` or run it by hand) and keeps them as downloads.

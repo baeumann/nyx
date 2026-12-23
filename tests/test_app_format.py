@@ -937,6 +937,17 @@ class AheadOfTime(unittest.TestCase):
         self.assertTrue(all(isinstance(r.code, nyx.AOTCode) for r in app.routes))
 
 
+class Benchmark(unittest.TestCase):
+    def test_benchmark_script_measures_the_python_run(self):
+        run = os.environ.get("NYX_RUN", sys.executable).split()
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "benchmark.py"), os.path.join(ROOT, "examples", "forum.nyx"),
+                            "--python-only", "--seconds", "0.5", "--warmup", "0.3", "--runs", "1", "--paths", "/login", "/b/general",
+                            "--runner", " ".join(run)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("/b/general", r.stdout)
+        self.assertNotIn("errors!", r.stdout)
+
+
 class Examples(unittest.TestCase):
     def test_every_example_app_parses(self):
         folder = os.path.join(ROOT, "examples")
