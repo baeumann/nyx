@@ -9,11 +9,13 @@ build.py - turn a nyx web app into ONE native program.
 What you get is a single file (dist/forum, or dist/forum.exe on Windows) that contains
 
     * the nyx framework,
-    * your web app (the .nyx file),
+    * your web app (the pages, their code and their database setup),
     * the certificates for https,
 
 compiled to machine code with Nuitka.  There is no .nyx file and no Python source next to it that somebody could edit,
-and the program does not look for changes: what you built is what runs.
+and the program does not look for changes: what you built is what runs.  The pages are turned into Python functions
+first (nyx.compile_app), so they are compiled to machine code too: the text of your pages is not in the program, and
+nothing of the app is translated when the program starts.
 
 Use "python nyx.py app.nyx" while you develop (no build, a change shows after a reload) and this script when you ship.
 
@@ -93,6 +95,8 @@ def read_arguments():
     speed.add_argument("--without-postgresql", action="store_true", help="leave the PostgreSQL driver out: a smaller program that "
                                                                          "builds faster and uses SQLite only")
     speed.add_argument("--no-test", action="store_true", help="do not start the finished program to check it")
+    speed.add_argument("--no-compile-pages", action="store_true",
+                       help="keep the text of the pages in the program and translate it at start (for finding problems)")
     speed.add_argument("--keep-build-files", action="store_true", help="keep the build folder (the C sources) for inspection")
     return parser.parse_args()
 
@@ -224,7 +228,22 @@ def collect_tls_files(arguments, app, work_folder):
 def write_bundle(arguments, name, certificate, key, ca_bundle, work_folder):
     step(4, "Putting framework, app and certificates into one file")
 
-    bundle_text = nyx.make_bundle(arguments.app, certificate, key, ca_bundle)
+    app_text, with_pages = None, False
+    if not arguments.no_compile_pages:
+        try:
+            app_text, pages_source, report = nyx.compile_app(arguments.app)
+        except nyx.TemplateError as problem:
+            fail(str(problem))
+        done = [line for line in report if line.startswith("compiled")]
+        say("      pages compiled ahead of time: %d of %d" % (len(done), len(report)))
+        for line in report:
+            if not line.startswith("compiled"):
+                say("      " + line)                           # a piece that has to be translated at start
+        with open(os.path.join(work_folder, "nyx_pages.py"), "w", encoding="utf-8") as handle:
+            handle.write(pages_source)
+        with_pages = True
+
+    bundle_text = nyx.make_bundle(arguments.app, certificate, key, ca_bundle, app_text=app_text, with_pages=with_pages)
     bundle_path = os.path.join(work_folder, name + ".py")
 
     with open(bundle_path, "w", encoding="utf-8") as handle:

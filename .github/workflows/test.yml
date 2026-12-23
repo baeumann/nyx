@@ -30,6 +30,10 @@ jobs:
       - run: python -u tests/test_scale.py
       - run: python -u tests/test_examples.py
       - run: python -u tests/test_app_format.py
+      - name: the same with every page compiled ahead of time
+        run: python -u tests/test_app_format.py && python -u tests/test_examples.py
+        env:
+          NYX_AOT_SELFTEST: "1"
 
   postgres:
     name: postgresql

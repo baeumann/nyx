@@ -305,8 +305,10 @@ class Pages(Served):
         r, d = self.get("/boom")
         self.assertEqual(r.status, 500)
         self.assertIn("ZeroDivisionError", d)
-        self.assertRegex(d, r"page &quot;shop\.nyx&quot;, line \d+")
-        self.assertIn("value = value / 0", d)
+        line = APP.split("\n").index("        value = value / 0") + 1      # the line in the app file (APP starts with a newline)
+        self.assertRegex(d, r"page &quot;shop\.nyx&quot;, line %d\b" % line)
+        if not os.environ.get("NYX_AOT_SELFTEST"):                  # compiled pages do not carry their source text
+            self.assertIn("value = value / 0", d)
 
     def test_database_api_and_declared_tables(self):
         r, d = self.post("/api/items", {"name": "pear", "price": "1.5"})
@@ -406,6 +408,49 @@ class Bundle(unittest.TestCase):
                 text = f.read()
             self.assertNotIn("Home</h1>", text)                      # not readable in the bundle: it is compressed
             self.assertIn("EMBEDDED", text)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bundle_with_pages_compiled_ahead_of_time(self):
+        """What build.py does before Nuitka: stripped app text + nyx_pages.py + a bundle that imports it."""
+        tmp = tempfile.mkdtemp(prefix="nyx-bundle-")
+        try:
+            app = os.path.join(tmp, "shop.nyx")
+            with open(app, "w") as f:
+                f.write(APP)
+            stripped, pages, report = nyx.compile_app(app)
+            self.assertTrue(all(line.startswith("compiled") for line in report), report)
+            work = os.path.join(tmp, "run")
+            os.makedirs(work)
+            with open(os.path.join(work, "nyx_pages.py"), "w") as f:
+                f.write(pages)
+            with open(os.path.join(work, "shop_bundle.py"), "w") as f:
+                f.write(nyx.make_bundle(app, app_text=stripped, with_pages=True))
+            run = os.environ.get("NYX_RUN", sys.executable).split()
+            port = free_port()
+            p = subprocess.Popen(run + ["shop_bundle.py", "--port", str(port)], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                def get(path):
+                    for _ in range(80):
+                        try:
+                            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                            c.request("GET", path)
+                            r = c.getresponse()
+                            return r.status, r.read().decode()
+                        except OSError:
+                            time.sleep(0.1)
+                    self.fail("the program did not answer")
+                status, body = get("/")
+                self.assertEqual(status, 200)
+                self.assertIn("<h1>Home</h1>", body)
+                status, body = get("/boom")                          # a crash names the line of the app file
+                line = APP.split("\n").index("        value = value / 0") + 1
+                self.assertEqual(status, 500)
+                self.assertRegex(body, r"line %d\b" % line)
+                self.assertEqual(get("/nothing-here")[0], 404)
+            finally:
+                p.terminate()
+                p.wait(5)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -668,6 +713,228 @@ class Dashboard(Served):
         self.assertEqual(json.loads(self.get("/api/cluster")[1])["processes"], 1)
         self.assertEqual(self.get("/health")[0].status, 200)
         self.assertIn("nyx_http_requests_total", self.get("/metrics?format=prometheus")[1])
+
+
+class AheadOfTime(unittest.TestCase):
+    """Page code compiled ahead of time must do exactly what the same code does when it is run with exec()."""
+
+    def both(self, code, **variables):
+        python = textwrap.dedent(code).lstrip("\n")
+        lmap = list(range(1, python.count("\n") + 2))
+        written, scope = [], dict(variables, _w=lambda text: written.append(text))
+        failure = None
+        try:
+            exec(compile(python, "page", "exec"), scope)
+        except Exception as ex:
+            failure = type(ex)
+        text, _ = nyx._to_function(0, python, lmap)
+        space = {}
+        exec(compile(text, "nyx_pages.py", "exec"), space)
+        written2 = []
+        scope2 = nyx.Namespace(nyx._PLAIN_BUILTINS, **dict(variables, _w=lambda text: written2.append(text)))
+        failure2 = None
+        try:
+            space["nyx_block_0"](scope2)
+        except Exception as ex:
+            failure2 = type(ex)
+        self.assertEqual(failure, failure2, code)
+        self.assertEqual(written, written2, code)
+        mine = {k: v for k, v in scope.items() if not k.startswith("__") and k != "_w" and k not in variables}
+        theirs = {k: v for k, v in scope2.items() if k not in nyx._PLAIN_BUILTINS and k != "_w" and k not in variables}
+        shadowed = {k: v for k, v in scope2.items() if k in nyx._PLAIN_BUILTINS and v is not nyx._PLAIN_BUILTINS[k]}
+        theirs.update(shadowed)
+        self.assertEqual(sorted(mine), sorted(theirs), code)
+        for key, value in mine.items():
+            if callable(value):
+                self.assertEqual(getattr(value, "__name__", None), getattr(theirs[key], "__name__", None), code)
+            elif type(value).__eq__ is not object.__eq__:
+                self.assertEqual(value, theirs[key], code)
+            else:
+                self.assertEqual(type(value).__name__, type(theirs[key]).__name__, code)
+        return scope2
+
+    def test_plain_statements(self):
+        self.both("""
+            total = 0
+            for n in range(5):
+                total += n
+            if total > 5:
+                label = "big"
+            else:
+                label = "small"
+            _w(label + str(total))
+            del n
+        """)
+
+    def test_template_like_code(self):
+        self.both("""
+            _w("<ul>")
+            for post in posts:
+                _w("<li>")
+                _w(str(post["id"]) + html(post["title"]))
+                if post["id"] > 1:
+                    _w("!")
+                _w("</li>")
+            _w("</ul>")
+        """, posts=[{"id": 1, "title": "a"}, {"id": 2, "title": "b"}], html=lambda s: s.upper())
+
+    def test_functions_closures_and_globals(self):
+        self.both("""
+            base = 10
+            def add(x, y=base):
+                return x + y + base
+            def counter():
+                count = 0
+                def step():
+                    nonlocal count
+                    count += 1
+                    return count
+                return step
+            c = counter()
+            c(); c()
+            result = add(1) + c()
+            def later():
+                return fresh * 2
+            fresh = 21
+            _w(str(later()) + str(result))
+            def setter():
+                global changed
+                changed = "yes"
+            setter()
+            _w(changed)
+        """)
+
+    def test_recursion_decorators_lambdas(self):
+        self.both("""
+            def factorial(n):
+                return 1 if n < 2 else n * factorial(n - 1)
+            def loud(f):
+                def inner(*a, **k):
+                    return str(f(*a, **k)).upper()
+                return inner
+            @loud
+            def name(x):
+                return "n" + x
+            square = lambda v, k=3: v * v * k
+            _w(str(factorial(6)) + name("x") + str(square(4)))
+        """)
+
+    def test_comprehensions_and_scopes(self):
+        self.both("""
+            items = [3, 1, 2]
+            factor = 10
+            scaled = [i * factor for i in items if i > factor // 10 - 1]
+            lookup = {i: i * factor for i in items}
+            unique = {i % 2 for i in items}
+            gen = sum(i * factor for i in items)
+            nested = [[a * b for a in items] for b in items]
+            pick = [x for x in items if any(x == y for y in lookup)]
+            names = ", ".join(str(i) for i in sorted(items))
+            _w(names)
+        """)
+
+    def test_classes(self):
+        self.both("""
+            unit = "kg"
+            class Box:
+                size = 3
+                label = "box" + unit
+                def show(self):
+                    return self.label + str(self.size) + unit
+                @property
+                def double(self):
+                    return self.size * 2
+            b = Box()
+            _w(b.show() + str(b.double))
+        """)
+
+    def test_exceptions_and_with(self):
+        self.both("""
+            try:
+                value = 1 / zero
+            except ZeroDivisionError as problem:
+                value = "caught " + type(problem).__name__
+            else:
+                value = "no"
+            finally:
+                done = True
+            try:
+                missing_name
+            except NameError as again:
+                _w("name error")
+            class Quiet:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            with Quiet() as handle:
+                got = handle is not None
+            _w(value)
+        """, zero=0)
+
+    def test_imports_at_top_level(self):
+        scope = self.both("""
+            import json
+            import os.path
+            import xml.dom.minidom as dom
+            from collections import OrderedDict as OD, deque
+            from os import path
+            _w(json.dumps({"a": 1}) + os.path.sep + str(type(OD())) + str(deque([1])) + path.sep)
+        """)
+        self.assertIn("dom", scope)
+
+    def test_shadowing_a_builtin_and_unpacking(self):
+        self.both("""
+            len = 3
+            first, *rest = [1, 2, 3]
+            (a, b), c = (1, 2), 3
+            for index, (k, v) in enumerate({"x": 1}.items()):
+                last = (index, k, v)
+            data = {"a": 1}
+            data["b"] = 2
+            data.update(c=3)
+            text = "%s-%s" % (first, len)
+            _w(text)
+        """)
+
+    def test_undefined_names_fail_the_same_way(self):
+        self.both("""
+            _w("before")
+            unknown_name + 1
+        """)
+
+    def test_names_set_by_the_caller_are_found_and_changed(self):
+        scope = self.both("""
+            layout = None
+            page_title = "T" + suffix
+            counter += 1
+        """, layout="default", page_title="", suffix="!", counter=1)
+        self.assertEqual((scope["layout"], scope["page_title"], scope["counter"]), (None, "T!", 2))
+
+    def test_what_cannot_be_compiled_is_refused_not_miscompiled(self):
+        for code in ("print(globals())", "x = eval('1')", "(y := 5)", "from os import *",
+                     "match v:\n    case 1:\n        pass"):
+            with self.assertRaises(nyx._NotCompilable, msg=code):
+                nyx._to_function(0, code + "\n", [1, 2, 3, 4])
+
+    def test_line_numbers_point_into_the_app_file(self):
+        python = "a = 1\n\nb = 2\nc = 1 / 0\n"
+        lmap = [10, 11, 12, 20]
+        text, table = nyx._to_function(0, python, lmap)
+        lines = text.split("\n")
+        n = next(i for i, t in enumerate(lines) if "1 / 0" in t)
+        self.assertEqual(table[n], 20)
+        self.assertEqual(table[next(i for i, t in enumerate(lines) if "b" in t and "2" in t)], 12)
+
+    def test_a_whole_app_runs_as_functions_and_the_text_is_gone(self):
+        stripped, module, report = nyx.compile_app("shop.nyx", APP)
+        self.assertTrue(all(r.startswith("compiled") for r in report), report)
+        self.assertNotIn("value / 0", stripped)
+        self.assertNotIn("<h1>", stripped)                     # the pages' HTML is not in the app text any more
+        self.assertIn("<application", stripped)
+        self.assertEqual(stripped.count("\n"), APP.replace("\r\n", "\n").count("\n"))     # same line numbers
+        blocks, lines = nyx.load_pages(module)
+        app = nyx.parse_app(stripped, "shop.nyx", nyx.AheadOfTime(blocks, lines))
+        self.assertEqual([r.address for r in app.routes], [r.address for r in nyx.parse_app(APP, "shop.nyx").routes])
+        self.assertTrue(all(isinstance(r.code, nyx.AOTCode) for r in app.routes))
 
 
 class Examples(unittest.TestCase):

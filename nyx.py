@@ -26,7 +26,7 @@ A page is Python on top (between --- lines) and HTML below:
 
 `{{ x }}` prints x HTML-escaped; `{{ x | safe }}` prints it as it is.  See the README for everything a page can use.
 """
-import argparse, asyncio, atexit, contextlib, base64, collections, concurrent.futures, zlib, gzip, hashlib, hmac, http, io, json, mimetypes, os, re, secrets
+import argparse, asyncio, ast, atexit, builtins, contextlib, base64, collections, concurrent.futures, zlib, gzip, hashlib, hmac, http, io, json, mimetypes, os, re, secrets
 import bisect, shutil, signal, socket, sqlite3, ssl, struct, sys, tempfile, textwrap, threading, time, traceback
 from email.utils import formatdate
 from html import escape as _escape, unescape as _unescape
@@ -126,8 +126,8 @@ def _split_filters(expr):
     return [p.strip() for p in parts]
 
 
-def compile_template(src, path="<template>", offset=0, logic=None, logic_line=1):
-    """-> (code object, line map).  The part between the --- lines is copied as it is, the rest becomes _w('text')
+def generate_template(src, path="<template>", offset=0, logic=None, logic_line=1):
+    """-> (Python source, line map).  The part between the --- lines is copied as it is, the rest becomes _w('text')
     and _w(_e(value)) calls; {% if %} {% for %} ... {% end %} become Python blocks.
     offset: add this to every line number (the text sits further down in a bigger file).  logic: Python code that runs
     first (instead of a --- section), its first line is line `logic_line` of the file."""
@@ -212,8 +212,18 @@ def compile_template(src, path="<template>", offset=0, logic=None, logic_line=1)
         fail("missing {% end %}: a block is still open at the end of the file", src.count("\n") + 1 + offset)
     if not out:
         out, lmap = ["pass"], [1]
+    return "\n".join(out) + "\n", lmap
+
+
+def compile_template(src, path="<template>", offset=0, logic=None, logic_line=1):
+    """-> (code object, line map): generate_template() and compile the result."""
+    python, lmap = generate_template(src, path, offset, logic, logic_line)
+    return _compile_generated(python, lmap, path), lmap
+
+
+def _compile_generated(python, lmap, path):
     try:
-        return compile("\n".join(out) + "\n", path, "exec"), lmap
+        return compile(python, path, "exec")
     except SyntaxError as ex:
         line = lmap[ex.lineno - 1] if ex.lineno and ex.lineno <= len(lmap) else 0
         raise TemplateError("%s:%d: %s" % (path, line, ex.msg)) from None
@@ -1441,7 +1451,7 @@ class Ctx:
 
     def namespace(self):
         r, site = self.req, self.site
-        ns = self.ns = dict(site.base_ns)
+        ns = self.ns = site.ns_type(site.base_ns)
         uid = self.session.get("uid")
         if uid is not None and time.time() - self.session.get("t", 0) < 30 * 86400:
             self.user = site.user_by_id(uid)
@@ -1464,7 +1474,7 @@ class Ctx:
     def include(self, name, **variables):
         """Run another file in this page's scope (variables are shared)."""
         self.ns.update(variables)
-        exec(self.site.load(self.site.inside(name)), self.ns)
+        _run(self.site.load(self.site.inside(name)), self.ns)
 
     def header(self, name, value):
         self.res.headers[name.lower()] = str(value).replace("\r", "").replace("\n", "")
@@ -1585,6 +1595,7 @@ class Site:
         self.hub, self.kv, self.jobs = Hub(self), Cache(self), Jobs(self)
         self.metrics, self.server = Metrics(self), None
         self.metrics_address = self.health_address = self.metrics_token = None
+        self.ns_type = dict                             # AppSite switches to Namespace when its code was compiled ahead of time
         self.base_ns = {"e": e, "_e": e, "_f": FILTERS, "filters": FILTERS, "Raw": Raw, "db": self.db, "site": self,
                         "json": json, "time": time, "os": os, "re": re, "title": "", "content": "",
                         "cache": self.kv, "jobs": self.jobs, "publish": self.hub.publish,
@@ -1905,7 +1916,7 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
         ns["error_status"], ns["error_message"] = status, message
         try:
             try:
-                exec(self.load(path), ns)
+                _run(self.load(path), ns)
                 self._wrap(ctx, ns)
             except Stop:
                 pass
@@ -1930,7 +1941,7 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
             ns["content"], ns["page_content"], ns["layout"] = content, content, None
             if ns.get("page_title"):
                 ns["title"] = ns["page_title"]
-            exec(self.load(self.inside(layout)), ns)
+            _run(self.load(self.inside(layout)), ns)
 
     def _finish(self, ctx):
         s = ctx.session
@@ -2091,8 +2102,9 @@ _COLUMN_ATTRS = {"name", "type", "required", "default", "unique", "length"}
 
 
 class Element:
-    def __init__(self, name, attrs, body, line, body_line, children):
+    def __init__(self, name, attrs, body, line, body_line, children, span=None):
         self.name, self.attrs, self.body, self.line, self.body_line, self.children = name, attrs, body, line, body_line, children
+        self.span = span                                    # where the body sits in the file (start, end)
 
     def child(self, name):
         return next((c for c in self.children if c.name == name), None)
@@ -2140,7 +2152,7 @@ def _parse_block(text, line_of, filename, pos, end, allowed, parent):
         if close < 0:
             raise TemplateError("%s:%d: <%s> is opened here but never closed with </%s>" % (filename, line, name, name))
         children = _parse_block(text, line_of, filename, m.end(), close, kids, name) if kind == "container" else []
-        items.append(Element(name, attrs, text[m.end():close], line, line_of(m.end()), children))
+        items.append(Element(name, attrs, text[m.end():close], line, line_of(m.end()), children, (m.end(), close)))
         pos = close + len(name) + 3
 
 
@@ -2288,6 +2300,57 @@ def translate_content(text, filename, first_line, has_css=False, has_js=False, i
 
 
 # ── the parsed app ──────────────────────────────────────────────────────────────────────────────────────────────
+class Namespace(dict):
+    """The variables of one page when its code was compiled ahead of time: a name that is not in here is looked up
+    among the built-in names (len, str, range ...) and is a NameError otherwise, like Python does for a module."""
+    __slots__ = ()
+
+    def __missing__(self, name):
+        try:
+            return _BUILTINS[name]
+        except KeyError:
+            raise NameError("name %r is not defined" % name) from None
+
+
+_BUILTINS = vars(builtins)
+_PLAIN_BUILTINS = {k: v for k, v in _BUILTINS.items() if not k.startswith("__")}
+
+
+class AheadOfTime:
+    """Code that was turned into Python functions at build time (see compile_app).  Two modes: collecting (while
+    compiling an app: parse_app hands every piece of generated code to add()) and using (blocks = the functions in
+    the order parse_app asks for them; None = this one was not compiled, compile it from the text as usual)."""
+    PAGES_FILE = "nyx_pages.py"
+
+    def __init__(self, blocks=None, lines=None):
+        self.blocks, self.lines, self.index, self.collected = blocks, lines, 0, []
+
+    def begin(self):
+        """Called once per piece of code, in file order -> the compiled function or None."""
+        i = self.index
+        self.index += 1
+        return self.blocks[i] if self.blocks is not None and i < len(self.blocks) else None
+
+    def add(self, display, python, lmap, els):
+        self.collected.append((display, python, lmap, els))
+
+
+class AOTCode:
+    """What stands in for a code object when the page is a function that takes the namespace."""
+    __slots__ = ("fn",)
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
+def _run(code, ns):
+    """Run page code in a namespace: a code object with exec, a compiled function by calling it."""
+    if type(code) is AOTCode:
+        code.fn(ns)
+    else:
+        exec(code, ns)
+
+
 class Route:
     def __init__(self, kind, address, methods, code, layout, title, segments, line):
         self.kind, self.address, self.methods, self.code, self.layout, self.title = kind, address, methods, code, layout, title
@@ -2319,7 +2382,7 @@ class App:
         self.filename, self.name, self.settings, self.schema = filename, "", {}, ""
         self.css, self.js, self.layouts, self.partials, self.routes, self.error_pages = "", "", {}, {}, [], {}
         self.assets, self.jobs, self.sources, self.version, self.shared = {}, {}, {}, "", []
-        self.database, self.tables = None, []
+        self.database, self.tables, self.aot_lines = None, [], None
 
 
 def _address(el, filename):
@@ -2384,8 +2447,9 @@ def _read_configuration(app, el, shown):
             app.tables.append({"name": name, "columns": columns, "indexes": indexes})
 
 
-def parse_app(text, filename="app.nyx"):
-    """Parse a .nyx file -> App.  Errors are TemplateError('file:line: what is wrong')."""
+def parse_app(text, filename="app.nyx", aot=None):
+    """Parse a .nyx file -> App.  Errors are TemplateError('file:line: what is wrong').
+    aot: an AheadOfTime (collects the generated code, or supplies functions that were compiled at build time)."""
     text = text.replace("\r\n", "\n")
     shown = os.path.basename(filename)
     line_of = _Lines(text)
@@ -2399,6 +2463,9 @@ def parse_app(text, filename="app.nyx"):
     if text[close + 14:].strip():
         raise TemplateError("%s:%d: there is text after </application>" % (shown, line_of(close + 14)))
     app = App(shown)
+    if aot is not None:
+        aot.index = 0
+        app.aot_lines = aot.lines if aot.blocks is not None else None
     attrs = {k: _unescape(a if a is not None else b) for k, a, b in _ATTR_PAIR.findall(m.group(2))}
     app.name, app.version = attrs.get("name", "app"), attrs.get("version", "")
     elements = _parse_block(text, line_of, shown, m.end(), close, _TOP, "application")
@@ -2418,8 +2485,28 @@ def parse_app(text, filename="app.nyx"):
     app.css, app.js = "\n\n".join(css), "\n\n".join(js)
     has_css, has_js = bool(app.css.strip()), bool(app.js.strip())
 
+    def begin():
+        """The piece of code that was compiled at build time, or None (then it is compiled from the text now)."""
+        hit = aot.begin() if aot is not None else None
+        return AOTCode(hit) if hit is not None else None
+
+    def produce(display, translated, offset, logic, els):
+        """Generate the Python for one piece of the app and compile it -> code object."""
+        try:
+            python, lmap = generate_template(translated, display, offset, logic)
+            code = _compile_generated(python, lmap, display)
+        except TemplateError as ex:
+            raise TemplateError(str(ex).replace(display, shown, 1)) from None
+        app.sources[display] = (lmap, lines, shown)
+        if aot is not None:
+            aot.add(display, python, lmap, [el for el in els if el is not None])
+        return code
+
     def compile_into(label, content_el, logic_el, is_layout=False, prefix=()):
         display = "%s [%s]" % (shown, label)
+        ready = begin()
+        if ready is not None:
+            return ready, display
         logic, logic_line, offset, translated = None, 1, 0, ""
         pairs = list(prefix)
         if logic_el is not None:
@@ -2431,13 +2518,7 @@ def parse_app(text, filename="app.nyx"):
             body, ln = _dedent(content_el.body, content_el.body_line)
             offset = ln - 1
             translated = translate_content(body, shown, ln, has_css, has_js, is_layout)
-        try:
-            code, lmap = compile_template(translated, display, offset, logic)
-        except TemplateError as ex:
-            msg = str(ex)
-            raise TemplateError(msg.replace(display, shown, 1)) from None
-        app.sources[display] = (lmap, lines, shown)
-        return code, display
+        return produce(display, translated, offset, logic, [content_el, logic_el]), display
 
     def guard(el):
         out = []
@@ -2482,17 +2563,14 @@ def parse_app(text, filename="app.nyx"):
                 raise TemplateError('%s:%d: <event_stream> needs channel="expression", for example channel="\'room:\' + route_parameters[\'id\']"' % (shown, el.line))
             pairs = guard(el) + [("server_sent_events(%s)" % " ".join(chans.split()), el.line)]
             display = "%s [event stream %s]" % (shown, addr)
-            try:
-                code, lmap = compile_template("", display, 0, pairs)
-            except TemplateError as ex:
-                raise TemplateError(str(ex).replace(display, shown, 1)) from None
-            app.sources[display] = (lmap, lines, shown)
+            code = begin() or produce(display, "", 0, pairs, [])
             app.routes.append(Route("page", addr, {"GET"}, code, "none", "", segs, el.line))
         elif name == "live_connection":
             addr, segs = _address(el, shown)
+            ready = begin()
             pairs = guard(el)
             logic = el.child("logic")
-            if logic is not None:
+            if ready is None and logic is not None:
                 body, ln = _dedent(logic.body, logic.body_line)
                 pairs += [(t, ln + i) for i, t in enumerate(body.split("\n"))]
             handlers = []
@@ -2500,7 +2578,7 @@ def parse_app(text, filename="app.nyx"):
                                       ("when_message_received", "_nyx_when_message_received", "connection, message"),
                                       ("when_closed", "_nyx_when_closed", "connection")):
                 child = el.child(tag)
-                if child is None:
+                if child is None or ready is not None:
                     continue
                 body, ln = _dedent(child.body, child.body_line)
                 pairs.append(("def %s(%s):" % (func, params), child.line))
@@ -2509,20 +2587,14 @@ def parse_app(text, filename="app.nyx"):
                 handlers.append("on_%s=%s" % ({"when_opened": "open", "when_message_received": "message", "when_closed": "close"}[tag], func))
             pairs.append(("open_websocket(%s)" % ", ".join(handlers), el.line))
             display = "%s [live connection %s]" % (shown, addr)
-            try:
-                code, lmap = compile_template("", display, 0, pairs)
-            except TemplateError as ex:
-                raise TemplateError(str(ex).replace(display, shown, 1)) from None
-            app.sources[display] = (lmap, lines, shown)
+            code = ready or produce(display, "", 0, pairs, [logic] + [el.child(t) for t in ("when_opened", "when_message_received", "when_closed")])
             app.routes.append(Route("page", addr, {"GET"}, code, "none", "", segs, el.line))
         elif name == "shared_code":
-            body, ln = _dedent(el.body, el.body_line)
             display = "%s [shared code]" % shown
-            try:
-                code, lmap = compile_template("", display, 0, [(t, ln + i) for i, t in enumerate(body.split("\n"))])
-            except TemplateError as ex:
-                raise TemplateError(str(ex).replace(display, shown, 1)) from None
-            app.sources[display] = (lmap, lines, shown)
+            code = begin()
+            if code is None:
+                body, ln = _dedent(el.body, el.body_line)
+                code = produce(display, "", 0, [(t, ln + i) for i, t in enumerate(body.split("\n"))], [el])
             app.shared.append(code)
         elif name == "background_job":
             jname = el.attrs.get("name", "").strip()
@@ -2544,19 +2616,365 @@ def parse_app(text, filename="app.nyx"):
     return app
 
 
+# ── ahead-of-time compiling: the pages of an app become ordinary Python functions ─────────────────────────────────
+# A page is Python code that runs with a dictionary of variables (the "namespace") as its globals.  A function cannot
+# do that, so at build time every name that would be looked up in the namespace is rewritten to _ns["name"] and the
+# page becomes `def nyx_block_N(_ns):`.  Nuitka then compiles those functions into the program, and the text of the
+# pages is not in the program any more.  Anything this rewriting cannot do exactly (globals(), walrus at the top
+# level ...) is left alone: that one piece is compiled from the text at start-up, as in the Python version.
+class _NotCompilable(Exception):
+    pass
+
+
+_UNSUPPORTED_NODES = tuple(getattr(ast, n) for n in ("NamedExpr", "Match", "TypeAlias", "TryStar") if hasattr(ast, n))
+_DYNAMIC_NAMES = {"globals", "locals", "vars", "eval", "exec", "dir"}
+
+
+class _Scope:
+    def __init__(self, kind, names=(), declared_global=(), declared_nonlocal=()):
+        self.kind, self.names = kind, set(names)
+        self.declared_global, self.declared_nonlocal = set(declared_global), set(declared_nonlocal)
+
+
+class _Bindings(ast.NodeVisitor):
+    """The names a piece of code binds in its own scope (not in the functions, classes and comprehensions inside it)."""
+    def __init__(self):
+        self.names, self.globals, self.nonlocals = set(), set(), set()
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.names.add(node.id)
+
+    def visit_FunctionDef(self, node):
+        self.names.add(node.name)           # the body belongs to the function, the name to us
+
+    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
+
+    def visit_Lambda(self, node):
+        pass
+
+    def visit_ListComp(self, node):
+        pass
+
+    visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.names.add(alias.asname or alias.name.split(".")[0])
+
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            self.names.add(alias.asname or alias.name)
+
+    def visit_ExceptHandler(self, node):
+        if node.name:
+            self.names.add(node.name)
+        self.generic_visit(node)
+
+    def visit_Global(self, node):
+        self.globals.update(node.names)
+
+    def visit_Nonlocal(self, node):
+        self.nonlocals.update(node.names)
+
+
+def _bindings(nodes):
+    found = _Bindings()
+    for node in nodes:
+        found.visit(node)
+    return found
+
+
+def _parameters(args):
+    names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+    names += [a.arg for a in (args.vararg, args.kwarg) if a]
+    return names
+
+
+class _Namespacer(ast.NodeTransformer):
+    """Rewrites page code (module level code) into the body of `def block(_ns)`."""
+    def __init__(self):
+        self.scopes = [_Scope("module")]
+
+    # -- which names live in the namespace ---------------------------------------------------------------------------
+    def in_namespace(self, name):
+        inner = self.scopes[-1]
+        if len(self.scopes) == 1 or name in inner.declared_global:
+            return True
+        if name in inner.names or name in inner.declared_nonlocal:
+            return False
+        for scope in reversed(self.scopes[1:-1]):
+            if scope.kind == "class":
+                continue                                    # a class body is not visible from the functions in it
+            if name in scope.declared_global:
+                return True
+            if name in scope.names or name in scope.declared_nonlocal:
+                return False
+        return True
+
+    def at_top(self):
+        return len(self.scopes) == 1
+
+    def enter(self, kind, nodes, parameters=()):
+        found = _bindings(nodes)
+        self.scopes.append(_Scope(kind, (found.names | set(parameters)) - found.globals, found.globals, found.nonlocals))
+
+    def leave(self):
+        self.scopes.pop()
+
+    # -- names -------------------------------------------------------------------------------------------------------
+    def visit_Name(self, node):
+        if not self.in_namespace(node.id):
+            return node
+        if node.id in _DYNAMIC_NAMES:
+            raise _NotCompilable("uses %s(), which needs the real namespace" % node.id)
+        new = ast.Subscript(value=ast.Name(id="_ns", ctx=ast.Load()), slice=ast.Constant(node.id), ctx=node.ctx)
+        return ast.copy_location(new, node)
+
+    # -- scopes ------------------------------------------------------------------------------------------------------
+    def visit_FunctionDef(self, node):
+        node.decorator_list = [self.visit(d) for d in node.decorator_list]
+        args = node.args
+        args.defaults = [self.visit(d) for d in args.defaults]
+        args.kw_defaults = [self.visit(d) if d is not None else None for d in args.kw_defaults]
+        for a in args.posonlyargs + args.args + args.kwonlyargs + [x for x in (args.vararg, args.kwarg) if x]:
+            if a.annotation is not None:
+                a.annotation = self.visit(a.annotation)
+        if node.returns is not None:
+            node.returns = self.visit(node.returns)
+        if getattr(node, "type_params", None):
+            raise _NotCompilable("generic functions")
+        top = self.at_top()
+        self.enter("function", node.body, _parameters(args))
+        node.body = self.statements(node.body)
+        self.leave()
+        return [node, self.bind(node.name, node)] if top else node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        if getattr(node, "type_params", None):
+            raise _NotCompilable("generic classes")
+        node.decorator_list = [self.visit(d) for d in node.decorator_list]
+        node.bases = [self.visit(b) for b in node.bases]
+        node.keywords = [self.visit(k) for k in node.keywords]
+        top = self.at_top()
+        self.enter("class", node.body)
+        node.body = self.statements(node.body)
+        self.leave()
+        return [node, self.bind(node.name, node)] if top else node
+
+    def visit_Lambda(self, node):
+        args = node.args
+        args.defaults = [self.visit(d) for d in args.defaults]
+        args.kw_defaults = [self.visit(d) if d is not None else None for d in args.kw_defaults]
+        self.enter("function", [], _parameters(args))
+        node.body = self.visit(node.body)
+        self.leave()
+        return node
+
+    def comprehension(self, node, parts):
+        first = node.generators[0]
+        first.iter = self.visit(first.iter)                 # this part is evaluated outside of the comprehension
+        names = set()
+        for g in node.generators:
+            names |= _bindings([ast.Expr(g.target)]).names
+        self.scopes.append(_Scope("comprehension", names))
+        for i, g in enumerate(node.generators):
+            g.target = self.visit(g.target)
+            if i:
+                g.iter = self.visit(g.iter)
+            g.ifs = [self.visit(c) for c in g.ifs]
+        for part in parts:
+            setattr(node, part, self.visit(getattr(node, part)))
+        self.leave()
+        return node
+
+    def visit_ListComp(self, node):
+        return self.comprehension(node, ["elt"])
+
+    visit_SetComp = visit_GeneratorExp = visit_ListComp
+
+    def visit_DictComp(self, node):
+        return self.comprehension(node, ["key", "value"])
+
+    # -- statements that bind names without a Name node ----------------------------------------------------------------
+    @staticmethod
+    def bind(name, node):
+        target = ast.Subscript(value=ast.Name(id="_ns", ctx=ast.Load()), slice=ast.Constant(name), ctx=ast.Store())
+        return ast.copy_location(ast.Assign(targets=[target], value=ast.Name(id=name, ctx=ast.Load())), node)
+
+    def visit_Global(self, node):
+        return ast.copy_location(ast.Pass(), node)          # the names are in the namespace anyway
+
+    def visit_Import(self, node):
+        if not self.at_top():
+            return node
+        out = []
+        for alias in node.names:
+            if alias.asname:
+                value = ast.Call(ast.Name("__import__", ast.Load()), [ast.Constant(alias.name)],
+                                 [ast.keyword("fromlist", ast.List([ast.Constant("_")], ast.Load()))])
+                name = alias.asname
+            else:
+                value = ast.Call(ast.Name("__import__", ast.Load()), [ast.Constant(alias.name)], [])
+                name = alias.name.split(".")[0]
+            target = ast.Subscript(ast.Name("_ns", ast.Load()), ast.Constant(name), ast.Store())
+            out.append(ast.copy_location(ast.Assign([target], value), node))
+        return out
+
+    def visit_ImportFrom(self, node):
+        if not self.at_top():
+            return node
+        if node.level or any(a.name == "*" for a in node.names):
+            raise _NotCompilable("a relative import or import *")
+        out = []
+        for alias in node.names:
+            module = ast.Call(ast.Name("__import__", ast.Load()), [ast.Constant(node.module)],
+                              [ast.keyword("fromlist", ast.List([ast.Constant(alias.name)], ast.Load()))])
+            target = ast.Subscript(ast.Name("_ns", ast.Load()), ast.Constant(alias.asname or alias.name), ast.Store())
+            out.append(ast.copy_location(ast.Assign([target], ast.Attribute(module, alias.name, ast.Load())), node))
+        return out
+
+    def visit_ExceptHandler(self, node):
+        if not (node.name and self.at_top()):
+            return self.generic_visit(node)
+        # `except Error as problem:` outside of a function: the name goes into the namespace and is removed again at the end
+        name = node.name
+        if node.type is not None:
+            node.type = self.visit(node.type)
+        body = self.statements(node.body)
+        node.name = "_nyx_error"
+        store = self.bind(name, node)
+        store.value = ast.Name(id="_nyx_error", ctx=ast.Load())
+        forget = ast.Expr(ast.Call(ast.Attribute(ast.Name("_ns", ast.Load()), "pop", ast.Load()), [ast.Constant(name), ast.Constant(None)], []))
+        node.body = [store, ast.copy_location(ast.Try(body=body, handlers=[], orelse=[], finalbody=[ast.copy_location(forget, node)]), node)]
+        return node
+
+    def visit_AnnAssign(self, node):
+        if self.at_top():
+            raise _NotCompilable("a variable annotation outside of a function")
+        return self.generic_visit(node)
+
+    def generic_visit(self, node):
+        if isinstance(node, _UNSUPPORTED_NODES):
+            raise _NotCompilable("%s" % type(node).__name__)
+        return super().generic_visit(node)
+
+    def statements(self, body):
+        out = []
+        for node in body:
+            new = self.visit(node)
+            out.extend(new if isinstance(new, list) else [new])
+        return out or [ast.Pass()]
+
+
+def _to_function(index, python, lmap):
+    """One piece of generated page code -> (source of `def nyx_block_N(_ns):`, [file line for each of its lines])."""
+    if not hasattr(ast, "unparse"):
+        raise _NotCompilable("compiling pages ahead of time needs Python 3.9 or newer")
+    tree = ast.parse(python)
+    walker = _Namespacer()
+    body = walker.statements(tree.body)
+    extra = {"type_params": []} if "type_params" in ast.FunctionDef._fields else {}       # (Python 3.12 and newer)
+    function = ast.FunctionDef(name="nyx_block_%d" % index,
+                               args=ast.arguments(posonlyargs=[], args=[ast.arg("_ns")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                               body=body, decorator_list=[], returns=None, **extra)
+    module = ast.Module(body=[function], type_ignores=[])
+    ast.fix_missing_locations(module)
+    text = ast.unparse(module)
+    again = ast.parse(text)
+    before, after = list(ast.walk(module)), list(ast.walk(again))
+    if len(before) != len(after) or any(type(a) is not type(b) for a, b in zip(before, after)):
+        raise _NotCompilable("the rewritten code does not read back the same")
+    by_line = {}
+    for old, new in zip(before, after):
+        if isinstance(new, ast.stmt) and new is not again.body[0]:      # (the first one is the wrapper we made)
+            origin = getattr(old, "lineno", None)
+            if origin and 0 < origin <= len(lmap):
+                by_line.setdefault(new.lineno, lmap[origin - 1])
+    count = len(text.split("\n"))
+    table, last = [], lmap[0] if lmap else 0
+    for n in range(1, count + 1):
+        last = by_line.get(n, last)
+        table.append(last)
+    return text, table
+
+
+def compile_app(app_file=None, text=None):
+    """Compile the pages of an app ahead of time -> (stripped app text, source of the nyx_pages module, report lines).
+    The stripped text is the app without the code of the pieces that were compiled (everything else stays: addresses,
+    layouts' names, styles, scripts, database setup).  Pieces that cannot be compiled stay in the text and are
+    compiled when the program starts."""
+    if text is None:
+        with open(app_file, encoding="utf-8") as f:
+            text = f.read()
+    text = text.replace("\r\n", "\n")
+    name = app_file or "app.nyx"
+    aot = AheadOfTime()
+    parse_app(text, name, aot)                                  # also refuses an app with errors
+    functions, tables, report, blank = [], [], [], []
+    for index, (display, python, lmap, els) in enumerate(aot.collected):
+        try:
+            source, table = _to_function(index, python, lmap)
+        except _NotCompilable as why:
+            functions.append(None)
+            report.append("kept as text:  %s  (%s)" % (display, why))
+            continue
+        functions.append(source)
+        tables.append((index, source, table))
+        blank += [el.span for el in els if el.span]
+        report.append("compiled:      %s" % display)
+    out = ["# Generated by nyx.py (compile_app) from the app file; the pages of the app as Python functions.",
+           "# Do not edit: it is made again at every build.", ""]
+    line_table = [0] * len(out)                                 # for each line of this module: the line of the app file
+    for index, source, table in tables:
+        out += [source, "", ""]
+        line_table += table + [0, 0]
+    names = ", ".join("nyx_block_%d" % i if functions[i] else "None" for i in range(len(functions)))
+    out += ["BLOCKS = (%s%s)" % (names, "," if len(functions) == 1 else ""), ""]
+    out.append("LINES = (")
+    wrapped, row = [], []
+    for n in line_table:
+        row.append(str(n))
+        if len(row) == 24:
+            wrapped.append("    " + ", ".join(row) + ",")
+            row = []
+    if row:
+        wrapped.append("    " + ", ".join(row) + ",")
+    out += wrapped + [")", ""]
+    stripped = text
+    for start, end in sorted(set(blank), reverse=True):
+        stripped = stripped[:start] + "\n" * stripped.count("\n", start, end) + stripped[end:]
+    # the stripped text must parse to exactly the same pieces, in the same order
+    check = AheadOfTime(blocks=[None] * len(functions))
+    parse_app(stripped, name, check)
+    if check.index != len(functions):
+        raise TemplateError("%s: internal error: the stripped app has %d pieces of code, expected %d" % (name, check.index, len(functions)))
+    return stripped, "\n".join(out), report
+
+
+def load_pages(source, origin=AheadOfTime.PAGES_FILE):
+    """The source of a nyx_pages module -> (BLOCKS, LINES), for running a compiled app without Nuitka (tests)."""
+    space = {"__name__": "nyx_pages"}
+    exec(compile(source, origin, "exec"), space)
+    return space["BLOCKS"], space["LINES"]
+
+
 class _JobCode:
     """What the job runner expects from a job: run(**data)."""
     def __init__(self, site, code):
         self.site, self.code = site, code
 
     def run(self, **data):
-        ns = dict(self.site.base_ns, _w=lambda text: None, job_data=data, **data)
-        exec(self.code, ns)
+        ns = self.site.ns_type(self.site.base_ns, _w=lambda text: None, job_data=data, **data)
+        _run(self.code, ns)
 
 
 class AppSite(Site):
     """A site that lives in one .nyx file (read from disk and reloaded when it changes, or embedded in a bundle)."""
-    def __init__(self, app_path, text=None, **options):
+    def __init__(self, app_path, text=None, pages=None, **options):
+        self.pages = pages                                      # a nyx_pages module made at build time (see compile_app), or None
         self.app_path = app_path if text is None else None
         self.display = os.path.basename(app_path)
         root = os.path.dirname(os.path.abspath(app_path)) if text is None else os.getcwd()
@@ -2565,7 +2983,7 @@ class AppSite(Site):
                 text = f.read()
             st = os.stat(app_path)
             self.app_stamp = (st.st_mtime_ns, st.st_size)
-        self.app = parse_app(text, app_path)
+        self.app = self._parse(text, app_path)
         cfg = self.app.settings
         if not isinstance(options.get("db"), DB):               # which database: --db / NYX_DB, else the <database> of the file
             wanted = options.get("db") or os.environ.get("NYX_DB")
@@ -2583,8 +3001,23 @@ class AppSite(Site):
         self.jobs._module = self._job_module
         self._apply_settings()
 
+    def _parse(self, text, path):
+        if self.pages is not None:                              # the code was compiled when the program was built
+            return parse_app(text, path, AheadOfTime(self.pages.BLOCKS, self.pages.LINES))
+        if os.environ.get("NYX_AOT_SELFTEST"):                  # tests: do the build step now, in this process
+            stripped, module, _ = compile_app(path, text)
+            blocks, lines = load_pages(module)
+            return parse_app(stripped, path, AheadOfTime(blocks, lines))
+        return parse_app(text, path)
+
     def _apply_settings(self):
         cfg = self.app.settings
+        if self.app.aot_lines is not None:                      # pages are functions that index their namespace
+            self.ns_type = Namespace
+            for key, value in _PLAIN_BUILTINS.items():
+                self.base_ns.setdefault(key, value)
+        else:
+            self.ns_type = dict
         self.login_url = cfg.get("login_page", "/login")
         self.metrics_address, self.health_address = cfg.get("metrics_address") or None, cfg.get("health_address") or None
         self.metrics_token = cfg.get("metrics_token") or None
@@ -2608,7 +3041,7 @@ class AppSite(Site):
         self.app_stamp = stamp
         try:
             with open(self.app_path, encoding="utf-8") as f:
-                self.app = parse_app(f.read(), self.app_path)
+                self.app = self._parse(f.read(), self.app_path)
             self.load_error = None
             self.files.clear()
             self._apply_settings()
@@ -2634,12 +3067,13 @@ class AppSite(Site):
                     raise
                 time.sleep(0.3)                                     # another worker is creating the same tables
         if self.app.shared:                                         # <shared_code>: functions every page can call
-            scope = dict(self.base_ns, _w=lambda text: None)
-            before = set(scope)
+            scope = self.ns_type(self.base_ns, _w=lambda text: None)
+            before = dict(scope)
             for code in self.app.shared:
-                exec(code, scope)
-            for key in set(scope) - before:
-                self.base_ns[key] = scope[key]
+                _run(code, scope)
+            for key in scope:
+                if key not in before or scope[key] is not before[key]:
+                    self.base_ns[key] = scope[key]
 
     # -- the hooks of Site -----------------------------------------------------------------------------------------
     def has_layout(self):
@@ -2674,6 +3108,8 @@ class AppSite(Site):
         ns["page_title"] = ns["title"] = getattr(page, "title", "") or ""
 
     def source_for(self, filename):
+        if self.app.aot_lines is not None and os.path.basename(filename) == AheadOfTime.PAGES_FILE:
+            return (self.app.aot_lines, [], self.display)       # a page that was compiled at build time
         hit = self.app.sources.get(filename)
         return (hit[0], hit[1], hit[2]) if hit else None
 
@@ -3535,11 +3971,16 @@ def _literal(data):
     return "_unpack(\n%s\n)" % rows
 
 
-def make_bundle(app_file, certificate=None, private_key=None, ca_bundle=None):
-    """-> the text of ONE python file: this nyx.py with the app (and optional TLS files) inside.  Used by --bundle and build.py."""
-    with open(app_file, encoding="utf-8") as f:
-        text = f.read().replace("\r\n", "\n")
-    parse_app(text, app_file)                                       # refuse to bundle an app with errors
+def make_bundle(app_file, certificate=None, private_key=None, ca_bundle=None, app_text=None, with_pages=False):
+    """-> the text of ONE python file: this nyx.py with the app (and optional TLS files) inside.  Used by --bundle and build.py.
+    build.py passes app_text (the app without the code that compile_app turned into functions) and with_pages=True:
+    the file then imports the module nyx_pages that sits next to it, which Nuitka compiles into the program."""
+    if app_text is None:
+        with open(app_file, encoding="utf-8") as f:
+            text = f.read().replace("\r\n", "\n")
+        parse_app(text, app_file)                                   # refuse to bundle an app with errors
+    else:
+        text = app_text
     with open(os.path.abspath(__file__), encoding="utf-8") as f:
         code = f.read()
     tail = 'if __name__ == "__main__":\n    sys.exit(main())'
@@ -3551,8 +3992,9 @@ def make_bundle(app_file, certificate=None, private_key=None, ca_bundle=None):
             with open(path, "rb") as f:
                 parts[key] = f.read()
     items = "".join('    "%s": %s,\n' % (k, _literal(v)) for k, v in parts.items())
+    pages = '    import nyx_pages\n    EMBEDDED["pages"] = nyx_pages\n' if with_pages else ""
     embedded = ("_unpack = lambda text: zlib.decompress(base64.b64decode(text))\n\n"
-                "EMBEDDED = {\n%s}\n\n\nif __name__ == \"__main__\":\n    sys.exit(main(embedded=EMBEDDED))" % items)
+                "EMBEDDED = {\n%s}\n\n\nif __name__ == \"__main__\":\n%s    sys.exit(main(embedded=EMBEDDED))" % (items, pages))
     return code.replace(tail, embedded)
 
 
@@ -3636,7 +4078,8 @@ def main(argv=None, embedded=None):
                    max_upload=a.max_upload * 1024 * 1024 if a.max_upload else None, gzip=not a.no_gzip, db=a.db)
     try:
         if embedded is not None:
-            site = AppSite("app.nyx", text=embedded["app"].decode("utf-8") if isinstance(embedded["app"], bytes) else embedded["app"], **options)
+            site = AppSite("app.nyx", text=embedded["app"].decode("utf-8") if isinstance(embedded["app"], bytes) else embedded["app"],
+                           pages=embedded.get("pages"), **options)
         elif os.path.isfile(target):
             site = AppSite(target, **options)
         else:

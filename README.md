@@ -241,7 +241,9 @@ framework + app + certificates into one Python file, compiles it with Nuitka, pu
 once to test it** (over https, comparing the certificate it serves with the one you gave).
 
 * **Altering it**: the program has no `.nyx` file and no Python source next to it, the app is compiled in and is not
-  re-read. That stops casual changes. Someone with enough skill can still take strings out of any program or replace the
+  re-read. The pages are compiled too: before Nuitka runs, `build.py` turns every page, layout, partial, job and live
+  connection into a Python function (`nyx.compile_app`), so the text of your pages is **not in the program at all**,
+  not even compressed, and nothing of the app is translated when the program starts. That stops casual changes. Someone with enough skill can still take strings out of any program or replace the
   whole file, so give the program its own system user and make the folder read-only as well.
 * **https is built in**: pass `--certificate` and `--private-key` (or `--self-signed HOST` for tests), or name them in
   the app (`tls_certificate_file`, `tls_private_key_file` in `<configuration>`, relative to the app file). The program then
@@ -253,14 +255,23 @@ once to test it** (over https, comparing the certificate it serves with the one 
   easier way; the built-in certificate is for internal servers, appliances and long-lived certificates. **Trusted
   authorities** (for connections your app makes to other servers) are taken from the build computer and built in too
   (`--ca-bundle FILE`, `--no-ca-bundle`).
-* **What the program is, and is not, faster at** (measured on the 2-core sandbox, forum example, `--threads 0`, 3 runs):
-  static files and framework work about the same as with Python (-5%), pages made of templates are **about 20% slower**
-  (7,000 against 9,000 requests per second), start takes 0.4 s against 0.1 s. The reason: Nuitka compiles nyx itself, but
-  the code of your pages is turned into Python bytecode at run time and keeps running in the interpreter, and calls
-  from the interpreter into compiled functions are a little slower than between interpreted ones. So the reasons to build
-  are **delivery** (one file, no Python, no source to edit on the server, certificates inside), not speed. For more speed use
-  `--workers`, `--threads 0` and caching (`shared_cache.remember`). Compiling the pages themselves ahead of time is
-  possible later, but not done.
+* **What the program is, and is not, faster at** (measured on the 2-core sandbox, forum example, `--threads 0`,
+  3 runs of 4 seconds, the load generator shares the two cores): the program is **not faster than `python nyx.py`**,
+  it is about 25% slower (8,200 against 11,000 requests per second for a template page, 6,200 against 7,400 for the cached
+  front page). Compiling the pages ahead of time makes no difference to that (+3% for a page, within the noise).
+  The reason is not the page code: Nuitka's program runs on a `libpython` that is slower than the `python3` program
+  (this machine's Python is built with profile-guided optimisation, BOLT and full link-time optimisation; the shared
+  library inside the Nuitka program is probably not, and compiled code cannot be inlined into it). A loop of plain bytecode runs 34% slower inside a Nuitka
+  program than in `python3`, with no nyx involved. A static `libpython` (Nuitka's
+  `--static-libpython=yes`, which needs a Python that ships `libpython3.x.a`) may do better; this machine has none, so
+  that is untested: measure on the machine you build on. So the reasons to build are **delivery** (one file, no Python, no
+  source to edit on the server, certificates inside, nothing of the pages readable), not speed. For more speed use
+  `--workers`, `--threads 0` and caching (`shared_cache.remember`). Start takes 0.4 s against 0.1 s.
+* **Pages that cannot be compiled** stay as text in the program and are translated when it starts (the build says
+  which): code that calls `globals()`, `locals()`, `eval()`, `exec()` or `dir()` at the top of a page, `import *`,
+  `:=` at the top level, `match`. Everything else is rewritten so that each variable of a page is looked up in the page's
+  namespace exactly as before (`tests/test_app_format.py`, class `AheadOfTime`, runs page code both ways and compares).
+  `--no-compile-pages` keeps all page text in the program, for finding problems.
 * **Same options as always**: `--port`, `--host`, `--workers`, `--db`, `--log`, `--metrics-address`...
 * **A native program runs only on the kind of computer that built it.** `.github/workflows/build.yml` builds Linux, macOS
   and Windows versions on GitHub (tag `v*` or run it by hand) and keeps them as downloads.
@@ -634,8 +645,9 @@ through the latest nython release. `build.yml` builds the example apps into nati
 $ python tests/test_nyx.py                 # template compiler + a real server over HTTP (25 tests)
 $ python tests/test_scale.py               # Range, gzip, uploads, SSE, WebSockets, accounts, jobs, workers (35 tests)
 $ python tests/test_examples.py            # the forum and the video site end to end (8 tests)
-$ python tests/test_app_format.py          # .nyx format, errors, database, metrics, bundling (33 tests)
+$ python tests/test_app_format.py          # .nyx format, errors, database, metrics, bundling, ahead-of-time pages (48 tests)
 $ NYX_TEST_PG=postgresql://user:pw@host/db python tests/test_scale.py    # the same on PostgreSQL
+$ NYX_AOT_SELFTEST=1 python tests/test_app_format.py    # the same, with every page compiled ahead of time (as in a built program)
 $ NYX_RUN="nython" python tests/test_nyx.py    # any of them through nython
 $ python tests/bench.py http://127.0.0.1:8000/ 5 32
 ```
