@@ -228,6 +228,24 @@ and `/metrics?show=cluster` add them up.
 `examples/metrics_dashboard.nyx` is a live dashboard built on it: tiles, a 60 second chart, the busiest addresses, a health
 badge and a traffic generator (~120 lines of Python and HTML plus the page design). Start it, press *Start*, watch.
 
+## Using nyx in a project: `get_nyx.py`
+
+A project that is built on nyx does not need a copy of the framework in its repository. Put the one small file
+`get_nyx.py` next to your `.nyx` file and let it fetch the rest:
+
+```console
+$ python -c "import urllib.request as u; u.urlretrieve('https://raw.githubusercontent.com/baeumann/nyx/main/get_nyx.py', 'get_nyx.py')"
+$ python get_nyx.py                   # downloads nyx.py and build.py, and updates get_nyx.py itself
+$ python nyx.py                       # run the app      (python build.py builds it)
+```
+
+Every run is a **forced download**: all three files are fetched again and replace what is there, and it says what changed
+(`nyx.py: updated 3.2.0 -> 3.3.0`). Nothing is replaced unless all downloads and checks worked. `nyx.lock` (created on the
+first run) holds `repo`, `ref` (branch, tag or commit) and an optional `min_version`; `python get_nyx.py --pin` pins
+the commit and a hash for each file, `--ref v3` switches the branch or tag, and `--check` verifies the files without
+network. Commit `get_nyx.py` and `nyx.lock`; put `nyx.py` and `build.py` in `.gitignore`. A private repository needs a
+token in `NYX_TOKEN`. CI runs `python get_nyx.py` as its first step.
+
 ## One native program
 
 ```console
