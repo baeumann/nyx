@@ -32,7 +32,7 @@ from email.utils import formatdate
 from html import escape as _escape, unescape as _unescape
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 
 
 # ── output ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -4025,9 +4025,23 @@ def _bundle(app_file, output=None):
     return 0
 
 
+def find_app(folders=None):
+    """The app to run or build when none is named: the only .nyx file in the current folder, else the only one next to
+    this script.  Returns its path, or None when there is none; raises LookupError when a folder has more than one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in folders or [os.getcwd(), here]:
+        found = sorted(n for n in os.listdir(folder) if n.endswith(".nyx") and os.path.isfile(os.path.join(folder, n)))
+        if len(found) > 1:
+            raise LookupError("more than one .nyx file in %s (%s): say which one" % (folder, ", ".join(found)))
+        if found:
+            path = os.path.join(folder, found[0])
+            return os.path.relpath(path) if os.path.splitdrive(path)[0] == os.path.splitdrive(os.getcwd())[0] else path
+    return None
+
+
 def main(argv=None, embedded=None):
     ap = argparse.ArgumentParser(prog="nyx", description="One-file web framework (stdlib only).")
-    ap.add_argument("site", nargs="?", default=None, help="an app file (app.nyx) or a folder with pages (default: the only .nyx file here, else ./www)")
+    ap.add_argument("site", nargs="?", default=None, help="an app file (app.nyx) or a folder with pages (default: the only .nyx file in this folder or next to nyx.py, else ./www)")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0 = all)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--threads", type=int, default=min(32, (os.cpu_count() or 1) + 4), help="threads running pages (0 = on the event loop: fastest, but a slow page blocks all)")
@@ -4078,10 +4092,10 @@ def main(argv=None, embedded=None):
         return 0
     target = a.site
     if embedded is None and target is None:
-        here = [n for n in sorted(os.listdir(".")) if n.endswith(".nyx")]
-        target = here[0] if len(here) == 1 else "www"
-        if len(here) > 1:
-            sys.stderr.write("more than one .nyx file here (%s): say which one to run\n" % ", ".join(here))
+        try:
+            target = find_app() or "www"
+        except LookupError as ex:
+            sys.stderr.write("%s\n" % ex)
             return 2
     if embedded is None and not os.path.exists(target):
         sys.stderr.write("nothing to serve at %r (create a starter with: nyx.py --init app.nyx)\n" % target)

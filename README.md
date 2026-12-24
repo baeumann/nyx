@@ -21,7 +21,9 @@ and background jobs.** Version 3.1 adds the single-file apps, the native build, 
 ```console
 $ python nyx.py --init app.nyx       # a small starter app
 $ python nyx.py app.nyx              # http://127.0.0.1:8000
+$ python nyx.py                      # the same: a project has one app, so the only .nyx file here is the one
 $ python build.py app.nyx            # dist/app, one native program
+$ python build.py                    # the same: builds the only .nyx file here, no name needed
 ```
 
 ## One file: `.nyx` apps
@@ -230,11 +232,14 @@ badge and a traffic generator (~120 lines of Python and HTML plus the page desig
 
 ```console
 $ pip install nuitka                          # and a C compiler; Linux also: apt install patchelf
+$ python build.py                              # a project folder with one .nyx file: that is the app -> dist/<name>
 $ python build.py examples/forum.nyx          # -> dist/forum (one file, no Python needed to run it)
 $ python build.py examples/forum.nyx --self-signed myshop.example.com
 $ python build.py app.nyx --certificate server.pem --private-key server.key --name shop
 $ ./dist/shop --port 443
 ```
+
+A nyx project has one app, so `nyx.py` and `build.py` need no file name: they take the only `.nyx` file in the current folder, or else the only one next to the script; with two they ask you to name one.
 
 `build.py` (readable top to bottom, six numbered steps) checks the tools and your app, collects the certificates, writes
 framework + app + certificates into one Python file, compiles it with Nuitka, puts the result into `dist/` and **starts it

@@ -2,9 +2,10 @@
 """
 build.py - turn a nyx web app into ONE native program.
 
-    python build.py examples/forum.nyx
-    python build.py examples/forum.nyx --self-signed myshop.example.com
-    python build.py examples/forum.nyx --certificate server.pem --private-key server.key --name forum
+    python build.py                                     # builds the only .nyx file in this folder
+    python build.py examples/forum.nyx                  # or say which one
+    python build.py --self-signed myshop.example.com
+    python build.py --certificate server.pem --private-key server.key --name forum
 
 What you get is a single file (dist/forum, or dist/forum.exe on Windows) that contains
 
@@ -73,8 +74,8 @@ def run(command, **options):
 def read_arguments():
     parser = argparse.ArgumentParser(description="Build a nyx web app into one native program.",
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     epilog="Example:  python build.py examples/forum.nyx --self-signed localhost")
-    parser.add_argument("app", help="the .nyx file to build")
+                                     epilog="Example:  python build.py --self-signed localhost")
+    parser.add_argument("app", nargs="?", help="the .nyx file to build (default: the only .nyx file in this folder, else next to build.py)")
     parser.add_argument("--name", help="name of the program (default: the name of the .nyx file)")
     parser.add_argument("--output-folder", default="dist", help="where the finished program is put (default: dist)")
 
@@ -98,7 +99,16 @@ def read_arguments():
     speed.add_argument("--no-compile-pages", action="store_true",
                        help="keep the text of the pages in the program and translate it at start (for finding problems)")
     speed.add_argument("--keep-build-files", action="store_true", help="keep the build folder (the C sources) for inspection")
-    return parser.parse_args()
+    arguments = parser.parse_args()
+    if not arguments.app:
+        try:
+            arguments.app = nyx.find_app()
+        except LookupError as problem:
+            fail(str(problem))
+        if not arguments.app:
+            fail("There is no .nyx file in this folder.  Say which app to build:   python build.py path/to/app.nyx")
+        say("Building %s" % arguments.app)
+    return arguments
 
 
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
