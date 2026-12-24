@@ -2178,8 +2178,19 @@ _ALLOWED_ATTRS = {"show": {"value", "raw"}, "if": {"condition"}, "otherwise_if":
                   "repeat": {"for", "in"}, "when_empty": set(), "set": {"name", "value"}, "include": None,
                   "include_stylesheet": set(), "include_script": set()}
 _SINGLE = {"show", "otherwise_if", "otherwise", "when_empty", "set", "include", "include_stylesheet", "include_script"}
-_CSS_LINK = '<link rel="stylesheet" href="/assets/app.css">'
-_JS_LINK = '<script src="/assets/app.js" defer></script>'
+_CSS_LINK = '<link rel="stylesheet" href="/assets/app.css%s">'
+_JS_LINK = '<script src="/assets/app.js%s" defer></script>'
+
+
+def _version(data):
+    """The version a link to a bundled asset carries: ?v=<hash of the bytes>.  A link that names its version can be cached
+    for a year (the address changes with the content), so the stylesheet is fetched once, not again every minute."""
+    return hashlib.sha1(data).hexdigest()[:10]
+
+
+def _link_version(flag):
+    """has_css / has_js are True, or the version string of the bundled asset (then the link names it)."""
+    return "?v=" + flag if isinstance(flag, str) else ""
 
 
 def translate_content(text, filename, first_line, has_css=False, has_js=False, is_layout=False):
@@ -2258,9 +2269,9 @@ def translate_content(text, filename, first_line, has_css=False, has_js=False, i
                     args.append("%s=%s" % (k.replace("-", "_"), " ".join(v.split())))
             rep = "{%% include %s %%}" % ", ".join(args)
         elif name == "include_stylesheet":
-            rep, seen["css"] = (_CSS_LINK if has_css else ""), True
+            rep, seen["css"] = (_CSS_LINK % _link_version(has_css) if has_css else ""), True
         elif name == "include_script":
-            rep, seen["js"] = (_JS_LINK if has_js else ""), True
+            rep, seen["js"] = (_JS_LINK % _link_version(has_js) if has_js else ""), True
         elif name in ("otherwise_if", "otherwise", "when_empty"):
             if name == "otherwise_if":
                 need(t, "condition")
@@ -2293,9 +2304,9 @@ def translate_content(text, filename, first_line, has_css=False, has_js=False, i
     result = "".join(out)
     if is_layout:                                                   # a layout without the include tags gets them automatically
         if has_css and not seen["css"]:
-            result = re.sub(r"(?i)</head>", lambda _m: _CSS_LINK + "</head>", result, count=1)
+            result = re.sub(r"(?i)</head>", lambda _m: _CSS_LINK % _link_version(has_css) + "</head>", result, count=1)
         if has_js and not seen["js"]:
-            result = re.sub(r"(?i)</body>", lambda _m: _JS_LINK + "</body>", result, count=1)
+            result = re.sub(r"(?i)</body>", lambda _m: _JS_LINK % _link_version(has_js) + "</body>", result, count=1)
     return result
 
 
@@ -2483,7 +2494,8 @@ def parse_app(text, filename="app.nyx", aot=None):
         elif el.name == "script":
             js.append(_dedent(el.body, el.body_line)[0])
     app.css, app.js = "\n\n".join(css), "\n\n".join(js)
-    has_css, has_js = bool(app.css.strip()), bool(app.js.strip())
+    has_css = _version(app.css.encode("utf-8") + b"\n") if app.css.strip() else False
+    has_js = _version(app.js.encode("utf-8") + b"\n") if app.js.strip() else False
 
     def begin():
         """The piece of code that was compiled at build time, or None (then it is compiled from the text now)."""
@@ -3122,8 +3134,10 @@ class AppSite(Site):
     # -- requests ----------------------------------------------------------------------------------------------------
     def serve_asset(self, req, address, data, ctype):
         etag = '"%s"' % hashlib.sha1(data).hexdigest()[:16]
+        # a link with ?v=<hash of these bytes> can never show different content: cache it for a year
+        named = req.query.get("v") == _version(data)
         headers = {"content-type": ctype + ("; charset=utf-8" if ctype.startswith(_TEXTY) else ""), "etag": etag,
-                   "cache-control": "public, max-age=60"}
+                   "cache-control": "public, max-age=31536000, immutable" if named else "public, max-age=60"}
         if req.headers.get("if-none-match") == etag:
             return 304, {"etag": etag}, b""
         if len(data) >= 512 and self.gzip and "gzip" in req.headers.get("accept-encoding", "") and ctype.startswith(_TEXTY):

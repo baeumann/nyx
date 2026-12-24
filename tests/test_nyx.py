@@ -74,7 +74,7 @@ class Server(unittest.TestCase):
         shutil.copytree(os.path.join(ROOT, "www"), cls.www)
         def w(name, text):
             os.makedirs(os.path.dirname(os.path.join(cls.www, name)), exist_ok=True)
-            with open(os.path.join(cls.www, name), "w") as f:
+            with open(os.path.join(cls.www, name), "w", encoding="utf-8") as f:
                 f.write(text)
         w("hello.pyp", '---\nlayout = None\nname = query.get("n", "x")\n---\nHello {{ name }}')
         w("post.pyp", "{{ method }}:{{ form.get('a') }}:{{ len(files) }}")

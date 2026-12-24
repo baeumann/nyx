@@ -108,7 +108,7 @@ class Program:
         command = self.command + ["--host", "127.0.0.1", "--port", str(self.port), "--no-tls",
                                   "--threads", str(arguments.threads), "--workers", str(arguments.workers),
                                   "--db", os.path.join(self.folder, "benchmark.db")]
-        self.log = open(os.path.join(self.folder, "log.txt"), "w")
+        self.log = open(os.path.join(self.folder, "log.txt"), "w", encoding="utf-8")
         env = dict(os.environ, NYX_SECRET="benchmark")
         self.process = subprocess.Popen(command, cwd=self.folder, stdout=self.log, stderr=subprocess.STDOUT, env=env)
         self.wait_until_ready()
@@ -127,7 +127,7 @@ class Program:
 
     def read_log(self):
         self.log.flush()
-        with open(os.path.join(self.folder, "log.txt")) as handle:
+        with open(os.path.join(self.folder, "log.txt"), encoding="utf-8") as handle:
             return handle.read()[-2000:]
 
     def stop(self):
@@ -357,7 +357,7 @@ def main():
                         program.results[path] = (runs, total_errors + errors, all_times + times)
         summary = report(programs, paths)
         if arguments.json:
-            with open(arguments.json, "w") as handle:
+            with open(arguments.json, "w", encoding="utf-8") as handle:
                 json.dump({"python": platform.python_version(), "cores": os.cpu_count(), "results": summary}, handle, indent=2)
             say("\nresults written to %s" % arguments.json)
     finally:

@@ -2,7 +2,7 @@
 """Tests of the single-file .nyx apps: the format and its error messages, routing, layouts, CSS/JS, live connections,
 jobs, reload, bundling, the managed database (configuration, SQLite fallback, Table API) and the runtime metrics.
     python tests/test_app_format.py        (NYX_RUN / NYX_TEST_PG work like in test_scale.py)"""
-import gzip, http.client, json, os, shutil, subprocess, sys, tempfile, textwrap, time, unittest
+import gzip, http.client, json, os, re, shutil, subprocess, sys, tempfile, textwrap, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -126,7 +126,7 @@ APP = r'''
 
     <background_job name="write_note">
         <logic>
-            with open(os.path.join(os.getcwd(), "note.out"), "a") as handle:
+            with open(os.path.join(os.getcwd(), "note.out"), "a", encoding="utf-8") as handle:
                 handle.write(text + "\n")
         </logic>
     </background_job>
@@ -226,7 +226,7 @@ class Served(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="nyx-app-")
         cls.path = os.path.join(cls.tmp, "shop.nyx")
-        with open(cls.path, "w") as f:
+        with open(cls.path, "w", encoding="utf-8") as f:
             f.write(cls.app_text)
         cls.port = free_port()
         cls.proc = start(cls.path, cls.port, "--threads", "4", *cls.extra, env={"NYX_SECRET": "x"})
@@ -256,8 +256,16 @@ class Pages(Served):
         self.assertEqual(r.status, 200)
         self.assertIn("<title>Home</title>", d)
         self.assertIn("<nav>menu</nav>", d)                          # the default layout
-        self.assertIn('<link rel="stylesheet" href="/assets/app.css">', d)   # added automatically
-        self.assertIn('<script src="/assets/app.js" defer></script>', d)
+        css = re.search(r'<link rel="stylesheet" href="(/assets/app\.css\?v=[0-9a-f]{10})">', d)   # added automatically
+        js = re.search(r'<script src="(/assets/app\.js\?v=[0-9a-f]{10})" defer></script>', d)
+        self.assertTrue(css and js, d)
+        for link, plain in ((css.group(1), "/assets/app.css"), (js.group(1), "/assets/app.js")):
+            r, _ = self.get(link)                                    # a link that names its version is cached for a year
+            self.assertIn("immutable", r.getheader("Cache-Control"))
+            r, _ = self.get(plain)                                   # the plain address is not
+            self.assertEqual(r.getheader("Cache-Control"), "public, max-age=60")
+            r, _ = self.get(plain + "?v=0000000000")                 # a wrong version is not trusted
+            self.assertEqual(r.getheader("Cache-Control"), "public, max-age=60")
         self.assertIn("<li>tea", d)
         self.assertIn("&lt;coffee&gt;", d)                           # show value="..." is escaped
         self.assertIn('<b class="badge">TEA!</b>', d)                # partial with an argument
@@ -328,7 +336,7 @@ class Pages(Served):
             if os.path.exists(note):
                 break
             time.sleep(0.1)
-        with open(note) as f:
+        with open(note, encoding="utf-8") as f:
             self.assertIn("from the job", f.read())
 
     def test_event_stream_and_live_connection(self):
@@ -348,20 +356,20 @@ class Pages(Served):
     def test_reload_keeps_the_old_app_on_errors(self):
         original = self.app_text
         try:
-            with open(self.path, "w") as f:
+            with open(self.path, "w", encoding="utf-8") as f:
                 f.write(original.replace("<h1>Home</h1>", "<h1>Changed</h1>"))
             for _ in range(40):
                 time.sleep(0.25)
                 if "Changed" in self.get("/")[1]:
                     break
             self.assertIn("Changed", self.get("/")[1])
-            with open(self.path, "w") as f:
+            with open(self.path, "w", encoding="utf-8") as f:
                 f.write(original.replace("<h1>Home</h1>", "<h1>Home</h1><if condition='1'>"))
             time.sleep(1.6)
             r, d = self.get("/")
             self.assertEqual(r.status, 500)
             self.assertIn("never closed", d)                          # debug mode explains
-            with open(self.path, "w") as f:
+            with open(self.path, "w", encoding="utf-8") as f:
                 f.write(original)
             for _ in range(40):
                 time.sleep(0.25)
@@ -369,7 +377,7 @@ class Pages(Served):
                     break
             self.assertIn("<h1>Home</h1>", self.get("/")[1])
         finally:
-            with open(self.path, "w") as f:
+            with open(self.path, "w", encoding="utf-8") as f:
                 f.write(original)
 
 
@@ -378,7 +386,7 @@ class Bundle(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="nyx-bundle-")
         try:
             app = os.path.join(tmp, "shop.nyx")
-            with open(app, "w") as f:
+            with open(app, "w", encoding="utf-8") as f:
                 f.write(APP)
             out = os.path.join(tmp, "shop_bundle.py")
             run = os.environ.get("NYX_RUN", sys.executable).split()
@@ -404,7 +412,7 @@ class Bundle(unittest.TestCase):
             finally:
                 p.terminate()
                 p.wait(5)
-            with open(out) as f:
+            with open(out, encoding="utf-8") as f:
                 text = f.read()
             self.assertNotIn("Home</h1>", text)                      # not readable in the bundle: it is compressed
             self.assertIn("EMBEDDED", text)
@@ -416,15 +424,15 @@ class Bundle(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="nyx-bundle-")
         try:
             app = os.path.join(tmp, "shop.nyx")
-            with open(app, "w") as f:
+            with open(app, "w", encoding="utf-8") as f:
                 f.write(APP)
             stripped, pages, report = nyx.compile_app(app)
             self.assertTrue(all(line.startswith("compiled") for line in report), report)
             work = os.path.join(tmp, "run")
             os.makedirs(work)
-            with open(os.path.join(work, "nyx_pages.py"), "w") as f:
+            with open(os.path.join(work, "nyx_pages.py"), "w", encoding="utf-8") as f:
                 f.write(pages)
-            with open(os.path.join(work, "shop_bundle.py"), "w") as f:
+            with open(os.path.join(work, "shop_bundle.py"), "w", encoding="utf-8") as f:
                 f.write(nyx.make_bundle(app, app_text=stripped, with_pages=True))
             run = os.environ.get("NYX_RUN", sys.executable).split()
             port = free_port()
@@ -458,7 +466,7 @@ class Bundle(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="nyx-bundle-")
         try:
             app = os.path.join(tmp, "bad.nyx")
-            with open(app, "w") as f:
+            with open(app, "w", encoding="utf-8") as f:
                 f.write('<application name="x"><page address="/"><content><if condition="1"></content></page></application>')
             run = os.environ.get("NYX_RUN", sys.executable).split()
             r = subprocess.run(run + [os.path.join(ROOT, "nyx.py"), "--bundle", app], capture_output=True)
@@ -689,7 +697,7 @@ class MetricsWorkers(Served):
 
 class Dashboard(Served):
     """The example app that shows the metrics (examples/metrics_dashboard.nyx)."""
-    with open(os.path.join(ROOT, "examples", "metrics_dashboard.nyx")) as _f:
+    with open(os.path.join(ROOT, "examples", "metrics_dashboard.nyx"), encoding="utf-8") as _f:
         app_text = _f.read()
 
     def test_dashboard_shows_the_numbers_it_causes(self):

@@ -89,7 +89,7 @@ An app is XML-like text with long names and blank lines between the parts. Pytho
 ### The parts of a file
 
 `<configuration>` must come first. Everything else can be in any order; several `<stylesheet>` / `<script>` parts are
-joined (and served as `/assets/app.css` and `/assets/app.js`, linked automatically).
+joined (and served as `/assets/app.css` and `/assets/app.js`, linked automatically). The link carries the version of the content (`/assets/app.css?v=821f471843`); such a link is cached by the browser for a year, and a changed stylesheet gets a new address, so a visitor loads the stylesheet once instead of again every minute.
 
 | Part | What it is |
 |---|---|

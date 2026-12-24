@@ -20,7 +20,7 @@ def free_port():
 def write(base, name, text, mode="w"):
     p = os.path.join(base, name)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, mode) as f:
+    with open(p, mode, **({} if "b" in mode else {"encoding": "utf-8"})) as f:
         f.write(text)
 
 
@@ -443,7 +443,7 @@ class Shared(Base):
             if os.path.exists(out):
                 break
             time.sleep(0.1)
-        with open(out) as f:
+        with open(out, encoding="utf-8") as f:
             self.assertEqual(f.read(), "hello job\n")
         con = nyx.DB(os.path.join(self.tmp, "nyx.db"))
         for _ in range(20):                                                       # the broken job stays in the table, retried later

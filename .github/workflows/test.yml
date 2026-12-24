@@ -34,6 +34,8 @@ jobs:
         run: python -u tests/test_app_format.py && python -u tests/test_examples.py
         env:
           NYX_AOT_SELFTEST: "1"
+      - name: the benchmark runs (python only, a short smoke run)
+        run: python -u benchmark.py --python-only --seconds 2 --runs 1 --warmup 1
 
   postgres:
     name: postgresql
