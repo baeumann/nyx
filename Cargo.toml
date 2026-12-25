@@ -1,0 +1,51 @@
+[package]
+name = "nyx-rust"
+version = "3.3.0"
+edition = "2021"
+description = "Rust web framework and CLI for building standalone web applications"
+license = "MIT"
+repository = "https://github.com/baeumann/nyx"
+readme = "README.md"
+include = [
+    "src/**",
+    "benchmarks/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "LICENSE",
+    "rust-toolchain.toml",
+]
+
+[[bin]]
+name = "nyx"
+path = "src/main.rs"
+
+[[bin]]
+name = "nyx-benchmark"
+path = "benchmarks/rust_http.rs"
+
+[dependencies]
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
+argon2 = "0.5"
+async-stream = "0.3"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hmac = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["any", "runtime-tokio-rustls", "sqlite", "postgres"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "fs"] }
+uuid = { version = "1", features = ["v4"] }
+sysinfo = { version = "0.37", default-features = false, features = ["disk", "system"] }
+
+[dev-dependencies]
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart"] }
+tower = { version = "0.5", features = ["util"] }
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

@@ -10,3 +10,4 @@ build/
 *.db-*
 *-data/
 note.out
+target/
