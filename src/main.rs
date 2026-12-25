@@ -93,9 +93,9 @@ fn cargo_executable() -> PathBuf {
                 .map(|path| path.join(".cargo"))
         });
     if let Some(home) = home {
-        let mut cargo = home.join("bin").join("cargo");
+        let cargo = home.join("bin").join("cargo");
         #[cfg(windows)]
-        cargo.set_extension("exe");
+        let cargo = cargo.with_extension("exe");
         if cargo.is_file() {
             return cargo;
         }

@@ -67,10 +67,14 @@ fn port() -> u16 {
 }
 
 fn binary_path(root: &Path, name: &str) -> PathBuf {
-    let mut path = root.join(name);
     #[cfg(windows)]
-    path.set_extension("exe");
-    path
+    {
+        root.join(name).with_extension("exe")
+    }
+    #[cfg(not(windows))]
+    {
+        root.join(name)
+    }
 }
 
 fn start_server(project: &str, name: &str, video_data: bool) -> TestServer {

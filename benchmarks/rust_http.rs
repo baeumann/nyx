@@ -94,9 +94,15 @@ fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn executable(path: &mut PathBuf) {
+fn executable(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
-    path.set_extension("exe");
+    {
+        path.with_extension("exe")
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 fn free_port() -> io::Result<u16> {
@@ -115,15 +121,13 @@ fn standalone_binary(
     }
 
     let root = workspace_root();
-    let mut cli = root.join("target").join("release").join("nyx");
-    executable(&mut cli);
+    let cli = executable(root.join("target").join("release").join("nyx"));
     if !cli.is_file() {
         return Err("Nyx CLI is missing; run `cargo build --release --bin nyx` first".into());
     }
     let folder = env::temp_dir().join(format!("nyx-rust-bench-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&folder)?;
-    let mut binary = folder.join("bench");
-    executable(&mut binary);
+    let binary = executable(folder.join("bench"));
     let build = Command::new(cli)
         .arg("build")
         .arg(root.join("examples").join("rust_native"))

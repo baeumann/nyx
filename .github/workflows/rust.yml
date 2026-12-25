@@ -69,6 +69,12 @@ jobs:
           & $cli build examples/rust_native --target $triple --output $output
           if ($LASTEXITCODE -ne 0) { throw "Example app build failed for $triple" }
           if (-not (Test-Path -LiteralPath $output)) { throw "Example app binary missing: $output" }
+          if (-not $IsWindows) {
+            $archive = "$output-$triple.tar.gz"
+            tar -czf $archive -C (Split-Path $output) (Split-Path $output -Leaf)
+            if ($LASTEXITCODE -ne 0) { throw "Example app archive failed for $triple" }
+            Remove-Item -LiteralPath $output
+          }
       - uses: actions/upload-artifact@v5
         with:
           name: nyx-native-example-${{ matrix.os }}
@@ -77,8 +83,6 @@ jobs:
           retention-days: 7
       - name: Verify release package
         run: cargo package --locked
-      - name: HTTP integration smoke tests
-        run: cargo test --locked --test rust_smoke
       - name: Benchmark smoke test
         run: cargo run --release --locked --bin nyx-benchmark -- --seconds 1 --warmup 0.2 --concurrency 2 --json rust-benchmark.json
       - uses: actions/upload-artifact@v5

@@ -100,9 +100,10 @@ at a reverse proxy and keep the app listener private. Use `NYX_HOST=0.0.0.0` onl
 app process directly.
 
 There is no cloud deployment command: upload the app executable and its required data/configuration to your hosting
-provider. The CI matrix builds the `rust_native` example for Linux, macOS, and Windows and exposes those binaries as
-short-lived Actions artifacts. Pushing a `v*` tag matching the Cargo package version publishes **Nyx CLI** release
-archives, not your app; adapt the workflow's app-build step to build your own project.
+provider. The CI matrix builds the `rust_native` example for Linux, macOS, and Windows and exposes the Windows executable
+and Unix tar archives as short-lived Actions artifacts. The Unix archives preserve executable permissions. Pushing a
+`v*` tag matching the Cargo package version publishes **Nyx CLI** release archives, not your app; adapt the workflow's
+app-build step to build your own project.
 
 ## Features
 
