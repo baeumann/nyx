@@ -81,7 +81,7 @@ class NyxPy(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "nyx.py"), "--port", str(port), "--no-tls", "--db", os.path.join(folder, "t.db")],
+        proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "nyx.py"), "--port", str(port), "--no-tls", "--database", os.path.join(folder, "t.db")],
                                 cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             body = None

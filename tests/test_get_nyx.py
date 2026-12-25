@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """get_nyx.py: the lock file, the download (from a local folder that stands in for GitHub), pins, versions, self-update.
 python tests/test_get_nyx.py"""
-import hashlib, os, shutil, subprocess, sys, tempfile, unittest
+import hashlib, os, pathlib, shutil, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "get_nyx.py")
@@ -33,7 +33,7 @@ class GetNyx(unittest.TestCase):
                 f.write(text)
 
     def run_tool(self, *args, **env):
-        environment = dict(os.environ, NYX_RAW_BASE="file://" + self.base, **env)
+        environment = dict(os.environ, NYX_RAW_BASE=pathlib.Path(self.base).as_uri(), **env)
         environment.pop("NYX_TOKEN", None)
         return subprocess.run([sys.executable, os.path.join(self.project, "get_nyx.py"), *args], capture_output=True, text=True,
                               env=environment, timeout=60)

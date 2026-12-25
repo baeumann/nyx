@@ -32,7 +32,7 @@ from email.utils import formatdate
 from html import escape as _escape, unescape as _unescape
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 
 # ── output ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1348,7 +1348,9 @@ class Auth:
         self.ctx.session["t"] = int(time.time())
         user = self.ctx.user = self.get(row["id"])
         if self.ctx.ns is not None:
-            self.ctx.ns["user"] = self.ctx.ns["current_user"] = user
+            self.ctx.ns["current_user"] = user
+            if "user" in self.ctx.ns:
+                self.ctx.ns["user"] = user
         return user
 
     def logout(self):
@@ -1356,7 +1358,9 @@ class Auth:
         self.ctx.session.pop("t", None)
         self.ctx.user = None
         if self.ctx.ns is not None:
-            self.ctx.ns["user"] = self.ctx.ns["current_user"] = None
+            self.ctx.ns["current_user"] = None
+            if "user" in self.ctx.ns:
+                self.ctx.ns["user"] = None
 
     def set_password(self, uid, password):
         if not isinstance(password, str) or not 8 <= len(password) <= 1000:
@@ -1455,20 +1459,21 @@ class Ctx:
         uid = self.session.get("uid")
         if uid is not None and time.time() - self.session.get("t", 0) < 30 * 86400:
             self.user = site.user_by_id(uid)
-        ns.update(request=r, method=r.method, query=r.query, form=r.form, files=r.files, params=r.params,
-                  cookies=r.cookies, session=self.session, response=self.res, _w=self.out.append,
-                  include=self.include, redirect=self.redirect, abort=self.abort, send=self.send,
-                  send_json=self.send_json, send_file=self.send_file, stream=self.stream, sse=self.sse,
-                  websocket=self.websocket, header=self.header, status=self.status, cookie=self.cookie,
-                  user=self.user, auth=Auth(self), login_required=self.login_required, require_role=self.require_role,
-                  layout="_layout.pyp" if site.has_layout() else None)
-        # the same things with longer, speaking names (use whichever you like)
-        ns.update(route_parameters=r.params, query_parameters=r.query, form_fields=ns["form"], uploaded_files=ns["files"],
-                  request_method=r.method, current_user=self.user, accounts=ns["auth"], redirect_to=self.redirect,
+        ns.update(request=r, session=self.session, response=self.res, cookies=r.cookies, _w=self.out.append, include=self.include,
+                  require_role=self.require_role, layout="_layout.pyp" if site.has_layout() else None)
+        # the spelled-out names: the only ones a .nyx app knows
+        ns.update(route_parameters=r.params, query_parameters=r.query, form_fields=r.form, uploaded_files=r.files,
+                  request_method=r.method, current_user=self.user, accounts=Auth(self), redirect_to=self.redirect,
                   stop_with_error=self.abort, respond_with_text=self.send, respond_with_json=self.send_json,
                   respond_with_file=self.send_file, respond_with_stream=self.stream, server_sent_events=self.sse,
                   open_websocket=self.websocket, set_header=self.header, set_status=self.status, set_cookie=self.cookie,
                   require_login=self.login_required, page_title="")
+        if site.short_names:                                    # folder sites keep the short names as well
+            ns.update(method=r.method, query=r.query, form=r.form, files=r.files, params=r.params,
+                      redirect=self.redirect, abort=self.abort, send=self.send, send_json=self.send_json,
+                      send_file=self.send_file, stream=self.stream, sse=self.sse, websocket=self.websocket,
+                      header=self.header, status=self.status, cookie=self.cookie, user=self.user, auth=ns["accounts"],
+                      login_required=self.login_required)
         return ns
 
     def include(self, name, **variables):
@@ -1577,9 +1582,26 @@ mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/wasm", ".wasm")
 
 
+# the abbreviations of the folder sites, and the name a .nyx app uses instead (for the message of a NameError)
+SHORT_NAMES = {"db": "database", "cache": "shared_cache", "jobs": "background_jobs", "publish": "publish_message",
+               "rate_limit": "limit_requests", "e": "escape_html", "abort": "stop_with_error", "send": "respond_with_text",
+               "send_json": "respond_with_json", "send_file": "respond_with_file", "stream": "respond_with_stream",
+               "sse": "server_sent_events", "websocket": "open_websocket", "header": "set_header", "status": "set_status",
+               "cookie": "set_cookie", "user": "current_user", "auth": "accounts", "login_required": "require_login",
+               "redirect": "redirect_to", "method": "request_method", "query": "query_parameters", "form": "form_fields",
+               "files": "uploaded_files", "params": "route_parameters", "title": "page_title", "content": "page_content"}
+
+
+def _database_from_environment():
+    """NYX_DATABASE (NYX_DB, the older spelling, still works)."""
+    return os.environ.get("NYX_DATABASE") or os.environ.get("NYX_DB")
+
+
 class Site:
+    short_names = True                                  # .nyx apps (AppSite) only know the long, spelled-out names
+
     def __init__(self, root, debug=False, trust_proxy=False, max_body=10 * 1024 * 1024, log=False, cross_origin=False,
-                 max_upload=1024 * 1024 * 1024, gzip=True, db=None):
+                 max_upload=1024 * 1024 * 1024, gzip=True, database=None):
         self.root = os.path.realpath(root)
         self.debug, self.trust_proxy, self.max_body, self.log = debug, trust_proxy, max_body, log
         self.cross_origin, self.max_upload, self.gzip = cross_origin, max_upload, gzip
@@ -1590,18 +1612,20 @@ class Site:
         self.cache = {}                                 # path -> (stamp, code, line map)
         self.files = {}                                 # path -> (stamp, headers, body)  small static files
         self.secret = self._secret()
-        self.db = db if isinstance(db, DB) else open_database(db or os.environ.get("NYX_DB"), "nyx.db")
+        self.db = database if isinstance(database, DB) else open_database(database or _database_from_environment(), "nyx.db")
         self.filters = FILTERS
         self.hub, self.kv, self.jobs = Hub(self), Cache(self), Jobs(self)
         self.metrics, self.server = Metrics(self), None
         self.metrics_address = self.health_address = self.metrics_token = None
         self.ns_type = dict                             # AppSite switches to Namespace when its code was compiled ahead of time
-        self.base_ns = {"e": e, "_e": e, "_f": FILTERS, "filters": FILTERS, "Raw": Raw, "db": self.db, "site": self,
-                        "json": json, "time": time, "os": os, "re": re, "title": "", "content": "",
-                        "cache": self.kv, "jobs": self.jobs, "publish": self.hub.publish,
-                        "rate_limit": self.rate_limit, "database": self.db, "escape_html": e, "shared_cache": self.kv,
+        self.base_ns = {"_e": e, "_f": FILTERS, "filters": FILTERS, "Raw": Raw, "site": self,
+                        "json": json, "time": time, "os": os, "re": re,
+                        "database": self.db, "escape_html": e, "shared_cache": self.kv,
                         "background_jobs": self.jobs, "publish_message": self.hub.publish,
                         "limit_requests": self.limit_requests, "runtime_metrics": MetricsApi(self.metrics)}
+        if self.short_names:                            # folder sites (.pyp pages) keep their short names
+            self.base_ns.update({"e": e, "db": self.db, "title": "", "content": "", "cache": self.kv, "jobs": self.jobs,
+                                 "publish": self.hub.publish, "rate_limit": self.rate_limit})
 
     def tables(self):
         """Create nyx's own tables (users, cache, rate limits, jobs) the first time they are needed."""
@@ -1938,9 +1962,11 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
                 return
             content = Raw("".join(ctx.out))
             ctx.out.clear()
-            ns["content"], ns["page_content"], ns["layout"] = content, content, None
-            if ns.get("page_title"):
-                ns["title"] = ns["page_title"]
+            ns["page_content"], ns["layout"] = content, None
+            if self.short_names:
+                ns["content"] = content
+                if ns.get("page_title"):
+                    ns["title"] = ns["page_title"]
             _run(self.load(self.inside(layout)), ns)
 
     def _finish(self, ctx):
@@ -1993,6 +2019,10 @@ CREATE INDEX IF NOT EXISTS nyx_jobs_status ON nyx_jobs (status, run_at);
                 for i in range(max(0, n - 3), min(len(src), n + 2)):
                     lines.append("    %s %4d | %s" % (">" if i + 1 == n else " ", i + 1, src[i]))
         msg = "%s: %s" % (type(ex).__name__, ex)
+        if isinstance(ex, NameError) and not self.short_names:
+            hit = re.match(r"name '(\w+)' is not defined", str(ex))
+            if hit and hit.group(1) in SHORT_NAMES:
+                msg += "  (in a .nyx app it is called %s)" % SHORT_NAMES[hit.group(1)]
         body = "<!doctype html><title>Error</title><body style='font:14px monospace;padding:1em'>" \
                "<h2 style='color:#b00'>%s</h2><pre>%s</pre><p>(debug mode: pass --no-debug to hide this)</p>" % (
                    _escape(msg), _escape("\n".join(lines)))
@@ -2182,6 +2212,30 @@ _CSS_LINK = '<link rel="stylesheet" href="/assets/app.css%s">'
 _JS_LINK = '<script src="/assets/app.js%s" defer></script>'
 
 
+_NOT_IN_CONTENT = ((ast.Lambda, "a lambda"), (ast.ListComp, "a list comprehension"), (ast.SetComp, "a set comprehension"),
+                   (ast.DictComp, "a dictionary comprehension"), (ast.GeneratorExp, "a generator expression"),
+                   (ast.NamedExpr, "an assignment inside an expression"), (ast.Await, "await"), (ast.Yield, "yield"),
+                   (ast.YieldFrom, "yield"))
+
+
+def _content_problem(expression):
+    """What is wrong with an expression in <content>, <layout> or <partial>, or "" when it only reads values: a name, an
+    attribute, an item, a comparison, a call of a function from <shared_code>.  Programs (lambdas, comprehensions) and the
+    inside of objects (names that start with an underscore) belong in <logic>."""
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError:
+        return ""                                       # the template compiler reports the syntax error with its line
+    for node in ast.walk(tree):
+        for kind, label in _NOT_IN_CONTENT:
+            if isinstance(node, kind):
+                return "%s is a small program" % label
+        name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+        if name.startswith("_"):
+            return "%r is internal (a name that starts with an underscore)" % name
+    return ""
+
+
 def _version(data):
     """The version a link to a bundled asset carries: ?v=<hash of the bytes>.  A link that names its version can be cached
     for a year (the address changes with the content), so the stylesheet is fetched once, not again every minute."""
@@ -2209,6 +2263,9 @@ def translate_content(text, filename, first_line, has_css=False, has_js=False, i
     stack = []
     for t in toks:                                                  # check nesting, find repeats that have <when_empty />
         name, pos = t["name"], t["m"].start()
+        if name == "set":
+            fail('<set> does not exist any more: <content> only shows values.  Compute "%s" in <logic> and show it' % (
+                t["attrs"].get("name", "").strip() or "the value"), pos)
         if name in _SINGLE:
             if t["close"] or not t["self"]:
                 fail("<%s> is a single tag: write it as <%s ... />" % (name, name), pos)
@@ -2244,6 +2301,10 @@ def translate_content(text, filename, first_line, has_css=False, has_js=False, i
         v = " ".join(t["attrs"][key].split())
         if "}}" in v or "%}" in v or "#}" in v:
             fail("the value of %s contains a character combination the template cannot handle: %s" % (key, v), t["m"].start())
+        problem = _content_problem(v)
+        if problem:
+            fail("<%s %s=\"...\"> only reads values; %s.  Do that in <logic> (or in <shared_code>) and show the result" % (
+                t["name"], key, problem), t["m"].start())
         return v
 
     out, pos, counter, opens, seen = [], 0, 0, [], {"css": False, "js": False}
@@ -2266,7 +2327,11 @@ def translate_content(text, filename, first_line, has_css=False, has_js=False, i
             args = ["%r" % t["attrs"]["partial"].strip()]
             for k, v in t["attrs"].items():
                 if k != "partial":
-                    args.append("%s=%s" % (k.replace("-", "_"), " ".join(v.split())))
+                    value = " ".join(v.split())
+                    problem = _content_problem(value)
+                    if problem:
+                        fail("<include %s=\"...\"> only reads values; %s.  Do that in <logic> and pass the result" % (k, problem), m.start())
+                    args.append("%s=%s" % (k.replace("-", "_"), value))
             rep = "{%% include %s %%}" % ", ".join(args)
         elif name == "include_stylesheet":
             rep, seen["css"] = (_CSS_LINK % _link_version(has_css) if has_css else ""), True
@@ -2535,7 +2600,7 @@ def parse_app(text, filename="app.nyx", aot=None):
     def guard(el):
         out = []
         if el.attrs.get("requires_login", "").lower() in ("yes", "true"):
-            out.append(("login_required()", el.line))
+            out.append(("require_login()", el.line))
         if el.attrs.get("requires_role"):
             out.append(("require_role(%s)" % ", ".join(repr(r.strip()) for r in el.attrs["requires_role"].split(",")), el.line))
         return out
@@ -2985,6 +3050,7 @@ class _JobCode:
 
 class AppSite(Site):
     """A site that lives in one .nyx file (read from disk and reloaded when it changes, or embedded in a bundle)."""
+    short_names = False
     def __init__(self, app_path, text=None, pages=None, **options):
         self.pages = pages                                      # a nyx_pages module made at build time (see compile_app), or None
         self.app_path = app_path if text is None else None
@@ -2997,10 +3063,10 @@ class AppSite(Site):
             self.app_stamp = (st.st_mtime_ns, st.st_size)
         self.app = self._parse(text, app_path)
         cfg = self.app.settings
-        if not isinstance(options.get("db"), DB):               # which database: --db / NYX_DB, else the <database> of the file
-            wanted = options.get("db") or os.environ.get("NYX_DB")
+        if not isinstance(options.get("database"), DB):         # which database: --database / NYX_DATABASE, else the <database> of the file
+            wanted = options.get("database") or _database_from_environment()
             config = self.app.database or {}
-            options["db"] = open_database(wanted or config.get("postgres_url"), config.get("sqlite_file", "app.db"),
+            options["database"] = open_database(wanted or config.get("postgres_url"), config.get("sqlite_file", "app.db"),
                                           config.get("require_postgres", False))
         for key, setting in (("max_upload", "max_upload_megabytes"), ("max_body", "max_body_megabytes")):
             if options.get(key) is None:
@@ -3117,7 +3183,9 @@ class AppSite(Site):
         if layout in ("none", "", None) or layout not in app.layouts:
             layout = None
         ns["layout"] = layout
-        ns["page_title"] = ns["title"] = getattr(page, "title", "") or ""
+        ns["page_title"] = getattr(page, "title", "") or ""
+        if self.short_names:
+            ns["title"] = ns["page_title"]
 
     def source_for(self, filename):
         if self.app.aot_lines is not None and os.path.basename(filename) == AheadOfTime.PAGES_FILE:
@@ -3940,7 +4008,7 @@ _STARTER_APP = """<application name="My first nyx app" version="1.0">
 
 
 def _tls_context(a, site, embedded):
-    """https from --cert/--key, else from the app's tls_*_file settings, else from the certificate built into a binary."""
+    """https from --certificate/--private-key, else from the app's tls_*_file settings, else from the certificate built into a binary."""
     embedded = embedded or {}
     if embedded.get("ca_bundle"):                                   # for connections the app makes to other servers
         folder = tempfile.mkdtemp(prefix="nyx-ca-")
@@ -3949,7 +4017,7 @@ def _tls_context(a, site, embedded):
             f.write(embedded["ca_bundle"])
         os.environ["SSL_CERT_FILE"] = path
         atexit.register(shutil.rmtree, folder, True)
-    cert, key = a.cert, a.key
+    cert, key = a.certificate, a.private_key
     if not cert and isinstance(site, AppSite) and site.app.settings.get("tls_certificate_file") and not embedded.get("certificate"):
         base = os.path.dirname(os.path.abspath(site.app_path or "."))
         cert = os.path.join(base, site.app.settings["tls_certificate_file"])
@@ -4047,11 +4115,15 @@ def main(argv=None, embedded=None):
     ap.add_argument("--threads", type=int, default=min(32, (os.cpu_count() or 1) + 4), help="threads running pages (0 = on the event loop: fastest, but a slow page blocks all)")
     ap.add_argument("--workers", type=lambda v: (os.cpu_count() or 1) if v == "auto" else int(v), default=1,
                     help="processes (Linux/macOS), or 'auto' = one per core")
-    ap.add_argument("--db", help="database: a sqlite file (default nyx.db) or postgres://user:pass@host/name  (or env NYX_DB)")
-    ap.add_argument("--bus", action=argparse.BooleanOptionalAction, default=None,
-                    help="share publish() between workers/servers through the database (default: on with --workers > 1)")
-    ap.add_argument("--cert", help="TLS certificate file (with --key: serve HTTPS)")
-    ap.add_argument("--key", help="TLS private key file")
+    ap.add_argument("--database", help="database: a sqlite file (default nyx.db) or postgres://user:pass@host/name  (or env NYX_DATABASE)")
+    ap.add_argument("--message-bus", action=argparse.BooleanOptionalAction, default=None,
+                    help="share published messages between workers/servers through the database (default: on with --workers > 1)")
+    ap.add_argument("--certificate", help="TLS certificate file (with --private-key: serve HTTPS)")
+    ap.add_argument("--private-key", help="TLS private key file")
+    ap.add_argument("--db", dest="database", help=argparse.SUPPRESS)                  # the older spellings still work
+    ap.add_argument("--bus", dest="message_bus", action=argparse.BooleanOptionalAction, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--cert", dest="certificate", help=argparse.SUPPRESS)
+    ap.add_argument("--key", dest="private_key", help=argparse.SUPPRESS)
     ap.add_argument("--no-tls", action="store_true", help="serve plain http even if the app has a certificate (behind a proxy)")
     ap.add_argument("--metrics-address", metavar="PATH", help="serve the runtime metrics as JSON here, e.g. /metrics")
     ap.add_argument("--health-address", metavar="PATH", help="serve a health check here, e.g. /health")
@@ -4103,7 +4175,7 @@ def main(argv=None, embedded=None):
     debug = a.debug if a.debug is not None else a.host in ("127.0.0.1", "localhost", "::1")
     options = dict(debug=debug, trust_proxy=a.trust_proxy, log=a.log, cross_origin=a.allow_cross_origin,
                    max_body=a.max_body * 1024 * 1024 if a.max_body else None,
-                   max_upload=a.max_upload * 1024 * 1024 if a.max_upload else None, gzip=not a.no_gzip, db=a.db)
+                   max_upload=a.max_upload * 1024 * 1024 if a.max_upload else None, gzip=not a.no_gzip, database=a.database)
     try:
         if embedded is not None:
             site = AppSite("app.nyx", text=embedded["app"].decode("utf-8") if isinstance(embedded["app"], bytes) else embedded["app"],
@@ -4153,7 +4225,7 @@ def main(argv=None, embedded=None):
         print("nyx %s serving %s on %s://%s:%d%s" % (__version__, site.display if isinstance(site, AppSite) else site.root, "https" if ctx else "http", a.host, a.port,
               "  (debug)" if debug else ""), flush=True)
     try:
-        bus = a.bus if a.bus is not None else a.workers > 1
+        bus = a.message_bus if a.message_bus is not None else a.workers > 1
         asyncio.run(_serve(site, sock, a.threads, ctx, bus=bus))
     except KeyboardInterrupt:
         pass

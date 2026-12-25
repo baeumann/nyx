@@ -67,6 +67,7 @@ APP = r'''
     <page address="/" title="Home">
         <logic>
             names = ["tea", "<coffee>", "milk"]
+            total = len(names) * 2
         </logic>
         <content>
             <h1>Home</h1>
@@ -81,7 +82,6 @@ APP = r'''
             <when_empty />
                 <p id="empty">no items</p>
             </repeat>
-            <set name="total" value="len(names) * 2" />
             <if condition="total == 7">seven
             <otherwise_if condition="total == 6" />six
             <otherwise />other
@@ -199,6 +199,26 @@ class Format(unittest.TestCase):
         self.assertIn('needs address="/something"', error_of('<application name="x"><page><content>x</content></page></application>'))
         self.assertIn("bad address part", error_of('<application name="x"><page address="/a/{b"><content>x</content></page></application>'))
 
+    def test_content_only_reads_values(self):
+        def content(inner):
+            return error_of('<application name="x"><page address="/">\n<content>%s</content></page></application>' % inner)
+        self.assertIn("<set> does not exist any more", content('<set name="total" value="1" />'))
+        self.assertIn('"total"', content('<set name="total" value="1" />'))
+        self.assertIn("a lambda is a small program", content('<show value="(lambda: 1)()" />'))
+        self.assertIn("list comprehension", content('<repeat for="n" in="[a for a in b]">x</repeat>'))
+        self.assertIn("generator expression", content('<if condition="any(a for a in b)">x</if>'))
+        self.assertIn("assignment inside an expression", content('<show value="(n := 3)" />'))
+        self.assertIn("'__class__' is internal", content('<show value="x.__class__" />'))
+        self.assertIn("'_secret' is internal", content('<show value="_secret" />'))
+        self.assertIn("<include value", content('<include partial="p" value="[a for a in b]" />'))
+        self.assertIn("in <logic>", content('<show value="(lambda: 1)()" />'))
+        self.assertIn("bad.nyx:2:", content('<show value="(lambda: 1)()" />'))
+        def parses(inner):
+            nyx.parse_app('<application name="x"><page address="/">\n<content>%s</content></page></application>' % inner, "ok.nyx")
+        for fine in ('<show value="notes[0].title" />', '<if condition="a and not b or c == 1">x</if>',
+                     '<show value="shout(name)" />', '<show value="count + 1" />', '<show value="\'a\' if x else \'b\'" />'):
+            parses(fine)
+
     def test_python_errors_point_into_the_app_file(self):
         message = error_of('<application name="x">\n<page address="/">\n<logic>\n    x = (1 +\n</logic>\n</page></application>')
         self.assertRegex(message, r"bad\.nyx:\d+:")
@@ -216,6 +236,116 @@ class Format(unittest.TestCase):
         self.assertIn('"id" is added for you', error_of(
             '<application name="x"><configuration><database><table name="t"><column name="id" type="text" /></table></database>'
             '</configuration></application>'))
+
+
+SHORT_NAMES_APP = """<application name="Names" version="1">
+    <page address="/long" layout="none"><logic>
+        number = database.find_value("SELECT 41 + 1")
+        escaped = escape_html("<b>")
+        set_header("x-test", "long")
+    </logic><content><show value="number" /> <show value="escaped" /> <show value="request_method" /> <show value="page_title" /></content></page>
+    <page address="/short" layout="none"><logic>
+        rows = db.find_all("SELECT 1")
+    </logic><content>never</content></page>
+    <page address="/short-user" layout="none"><logic>
+        name = user
+    </logic><content>never</content></page>
+    <page address="/own-names" layout="none"><logic>
+        query = "mine"
+        status = 7
+        user = "me"
+    </logic><content><show value="query" /> <show value="status" /> <show value="user" /></content></page>
+</application>
+"""
+
+
+class ShortNames(unittest.TestCase):
+    """A .nyx app knows only the spelled-out names; the folder sites keep the short ones."""
+    def test_short_names_are_not_there_and_the_message_says_the_new_name(self):
+        site = nyx.AppSite("names.nyx", text=SHORT_NAMES_APP, database=os.path.join(tempfile.mkdtemp(prefix="nyx-names-"), "n.db"))
+        for short in nyx.SHORT_NAMES:
+            if short in ("title", "content"):
+                continue
+            self.assertNotIn(short, site.base_ns, short)
+
+    def test_every_short_name_has_a_long_one_that_exists(self):
+        site = nyx.AppSite("names.nyx", text=SHORT_NAMES_APP, database=os.path.join(tempfile.mkdtemp(prefix="nyx-names-"), "n.db"))
+        for long_name in nyx.SHORT_NAMES.values():
+            self.assertTrue(long_name in site.base_ns or long_name in ("request_method", "query_parameters", "form_fields",
+                            "uploaded_files", "route_parameters", "page_title", "page_content", "current_user", "accounts",
+                            "stop_with_error", "respond_with_text", "respond_with_json", "respond_with_file",
+                            "respond_with_stream", "server_sent_events", "open_websocket", "set_header", "set_status",
+                            "set_cookie", "require_login", "redirect_to"), long_name)
+
+
+class ShortNamesServed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="nyx-names-")
+        cls.path = os.path.join(cls.tmp, "names.nyx")
+        with open(cls.path, "w", encoding="utf-8") as f:
+            f.write(SHORT_NAMES_APP)
+        cls.port = free_port()
+        cls.proc = start(cls.path, cls.port, "--threads", "2", env={"NYX_SECRET": "x"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(5)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def get(self, path):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        c.request("GET", path)
+        r = c.getresponse()
+        data = r.read().decode("utf-8", "replace")
+        c.close()
+        return r, data
+
+    def test_the_long_names_work(self):
+        r, d = self.get("/long")
+        self.assertEqual(r.status, 200, d)
+        self.assertIn("42 &amp;lt;b&amp;gt; GET", d)
+        self.assertEqual(r.getheader("x-test"), "long")
+
+    def test_a_short_name_is_an_error_that_names_the_new_one(self):
+        r, d = self.get("/short")
+        self.assertEqual(r.status, 500)
+        self.assertIn("name &#x27;db&#x27; is not defined", d)
+        self.assertIn("in a .nyx app it is called database", d)
+        r, d = self.get("/short-user")
+        self.assertIn("in a .nyx app it is called current_user", d)
+
+    def test_an_app_may_use_those_words_for_its_own_variables(self):
+        r, d = self.get("/own-names")
+        self.assertEqual((r.status, d.strip()), (200, "mine 7 me"))
+
+
+class CommandLine(unittest.TestCase):
+    def test_options_are_spelled_out_and_the_old_ones_still_work(self):
+        help_text = subprocess.run([sys.executable, os.path.join(ROOT, "nyx.py"), "--help"], capture_output=True, text=True).stdout
+        for word in ("--database", "--message-bus", "--certificate", "--private-key"):
+            self.assertIn(word, help_text)
+        for word in ("--db ", "--bus", "--cert ", "--key "):
+            self.assertNotIn(word, help_text)
+        parser_run = subprocess.run([sys.executable, "-c", "import sys; sys.argv=['nyx']; import nyx; print(nyx.SHORT_NAMES['db'])"],
+                                    capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(parser_run.stdout.strip(), "database")
+        tmp = tempfile.mkdtemp(prefix="nyx-cli-")
+        try:
+            for flag in ("--db", "--database"):
+                port = free_port()
+                proc = start(os.path.join(ROOT, "examples", "forum.nyx"), port, flag, os.path.join(tmp, flag.strip("-") + ".db"))
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    c.request("GET", "/login")
+                    self.assertEqual(c.getresponse().status, 200, flag)
+                finally:
+                    proc.terminate()
+                    proc.wait(5)
+                self.assertTrue(os.path.exists(os.path.join(tmp, flag.strip("-") + ".db")), flag)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class Served(unittest.TestCase):
@@ -569,7 +699,7 @@ class FallbackServer(Served):
 class MetricsUnit(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nyx-metrics-")
-        self.site = nyx.Site(os.path.join(self.tmp), db=os.path.join(self.tmp, "m.db"))
+        self.site = nyx.Site(os.path.join(self.tmp), database=os.path.join(self.tmp, "m.db"))
         self.m = self.site.metrics
 
     def tearDown(self):

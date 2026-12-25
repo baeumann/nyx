@@ -114,7 +114,12 @@ the rest. `/users/me` wins over `/users/{user_id}`. A page that exists only for 
 
 ### Tags inside `<content>`, `<layout>` and `<partial>`
 
-Values are Python expressions, written as attributes.
+Values are written as attributes, and **content only reads**: a name, `note.title`, `items[0]`, a comparison, `a and not b`,
+a call of a function from `<shared_code>` (`shout(name)`). Everything that computes, loops or builds something belongs in
+`<logic>` or `<shared_code>`; nyx refuses a lambda, a comprehension, an assignment inside an expression or a name that
+starts with an underscore here, and says in which line (`app.nyx:41: <show value="..."> only reads values; a list
+comprehension is a small program.  Do that in <logic> ...`). There is no `<set>` tag for the same reason: work out the
+value in `<logic>` and show it.
 
 | Tag | Does |
 |---|---|
@@ -122,7 +127,6 @@ Values are Python expressions, written as attributes.
 | `<show raw="expression" />` | prints it as it is (only for HTML you trust) |
 | `<if condition="...">` ... `<otherwise_if condition="..." />` ... `<otherwise />` ... `</if>` | choices |
 | `<repeat for="item" in="items">` ... `<when_empty />` ... `</repeat>` | loop, with an optional text for "no items" (`for="a, b"` unpacks pairs) |
-| `<set name="total" value="price * 3" />` | a variable |
 | `<include partial="name" key="expression" />` | a partial; the attributes are its variables |
 | `<comment>` ... `</comment>` | never sent to the browser |
 | `<include_stylesheet />`, `<include_script />` | where the app CSS/JS are linked (left out: nyx adds them before `</head>` / `</body>`) |
@@ -136,8 +140,10 @@ the line of your `.nyx` file in the browser (in debug mode).
 `database`, `accounts`, `shared_cache`, `background_jobs`, `runtime_metrics`, `publish_message(channel, data)`,
 `limit_requests(key, limit, per_seconds)`, `require_login()`, `redirect_to(address)`, `stop_with_error(status, text)`,
 `respond_with_text/json/file/stream(...)`, `server_sent_events(channel)`, `open_websocket(...)`, `set_header`,
-`set_status`, `set_cookie`, `escape_html`, `page_title`, `page_content`, `application_name`. The short names of the
-folder sites (`db`, `cache`, `auth`, `user`, `abort`, ...) work too. Database rows allow `row.title` as well as `row["title"]`.
+`set_status`, `set_cookie`, `escape_html`, `page_title`, `page_content`, `application_name`. A `.nyx` app knows **only these
+spelled-out names**; the abbreviations of the folder sites (`db`, `cache`, `auth`, `user`, `abort`, `query`, `form`, ...) do
+not exist there, so they are free for your own variables, and a mistake says the new name (`name 'db' is not defined (in a
+.nyx app it is called database)`). Database rows allow `row.title` as well as `row["title"]`.
 
 ### The database, handled for you
 
@@ -162,7 +168,7 @@ object, `database`. The configuration is the first thing in the file:
 </configuration>
 ```
 
-* **Which database**: the command line (`--db`) or `NYX_DB` first, then `postgres_url` (`${NAME}` is replaced by the
+* **Which database**: the command line (`--database`) or `NYX_DATABASE` first, then `postgres_url` (`${NAME}` is replaced by the
   environment variable, so passwords stay out of the file), and **if PostgreSQL is not configured or not reachable, the
   SQLite file** is used instead, with a clear message in the log (no password in it) and a *degraded* entry in `/health`.
   Say `require_postgres="yes"` if the app should refuse to start without it. The PostgreSQL driver is optional:
@@ -304,7 +310,7 @@ once to test it** (over https, comparing the certificate it serves with the one 
   `--runner nython` (to measure nython instead of Python) and `--json FILE` change what is measured. The forum
   example is filled with posts and comments first, so its pages have something to show. The load generator is Python
   too and runs on the same computer: close other programs and run it twice.
-* **Same options as always**: `--port`, `--host`, `--workers`, `--db`, `--log`, `--metrics-address`...
+* **Same options as always**: `--port`, `--host`, `--workers`, `--database`, `--log`, `--metrics-address`...
 * **A native program runs only on the kind of computer that built it.** `.github/workflows/build.yml` builds Linux, macOS
   and Windows versions on GitHub (tag `v*` or run it by hand) and keeps them as downloads.
 * **Options**: `--lto` (a few percent faster, a longer build), `--folder` (a folder instead of one file: starts faster),
@@ -404,7 +410,7 @@ An exact name beats `[x]`, which beats `[...x]`. Pages have clean URLs only: `/a
 | `cache`, `rate_limit()`, `jobs` | shared by all workers |
 | `json`, `time`, `os`, `re` | already imported |
 
-The database file is `nyx.db` in the working directory (`NYX_DB=/path/x.db` to change). Always pass values as `?`
+The database file is `nyx.db` in the working directory (`NYX_DATABASE=/path/x.db` to change). Always pass values as `?`
 parameters, never format them into the SQL string.
 
 A complete guestbook page (`www/guestbook.pyp` in the repo):
@@ -519,8 +525,8 @@ websocket(on_open=on_open, on_message=on_message)
 
 ## Database, cache, rate limits, jobs
 
-`db` works on **sqlite** (default, file `nyx.db`) and on **PostgreSQL**: `--db postgres://user:pass@host/name` (or
-`NYX_DB`). The PostgreSQL driver is not part of Python: `pip install "psycopg[binary]"` (nython installs it on demand).
+`db` works on **sqlite** (default, file `nyx.db`) and on **PostgreSQL**: `--database postgres://user:pass@host/name` (or
+`NYX_DATABASE`). The PostgreSQL driver is not part of Python: `pip install "psycopg[binary]"` (nython installs it on demand).
 Use the same code for both:
 
 ```python
@@ -550,7 +556,7 @@ and it runs on both. Connections are per thread and reconnect once if the server
   clients on every worker**: with more than one worker the messages go through the table `nyx_events`, every worker
   reads new rows within 0.1 s, and everybody sees them in the same order.
 * **Several machines**: point all of them at one PostgreSQL, give them the same `NYX_SECRET`, switch the message bus on
-  with `--bus`, and put a load balancer in front. A WebSocket or event stream stays on the machine it connected to, so
+  with `--message-bus`, and put a load balancer in front. A WebSocket or event stream stays on the machine it connected to, so
   no sticky sessions are needed. Caddy:
 
 ```
@@ -559,7 +565,7 @@ example.com {
 }
 ```
 
-  (run each with `nython nyx.py /srv/site --port 8080 --trust-proxy --db postgres://...`). Windows has no `--workers`:
+  (run each with `nython nyx.py /srv/site --port 8080 --trust-proxy --database postgres://...`). Windows has no `--workers`:
   start several instances on different ports behind the proxy.
 * Put videos and other large files on disk that all servers can reach (or on object storage and redirect to it).
 
@@ -608,10 +614,10 @@ connections, and with several workers and a PostgreSQL behind a load balancer yo
 
 ```console
 $ nython nyx.py [APP.nyx | SITE-FOLDER] [--host 0.0.0.0] [--port 8000]
-                [--cert cert.pem --key key.pem] [--no-tls]      # HTTPS
+                [--certificate cert.pem --private-key key.pem] [--no-tls]      # HTTPS
                 [--metrics-address /metrics] [--health-address /health] [--metrics-token T]
                 [--bundle APP.nyx [-o out.py]]       # one Python file with the app inside
-                [--threads N]  [--workers N|auto]  [--db sqlite-file-or-postgres://...]  [--bus | --no-bus]
+                [--threads N]  [--workers N|auto]  [--database sqlite-file-or-postgres://...]  [--message-bus | --no-message-bus]
                 [--debug | --no-debug] [--log] [--trust-proxy] [--allow-cross-origin]
                 [--max-body MB] [--max-upload MB] [--no-gzip] [--flood N]
 ```
@@ -620,7 +626,7 @@ Without a name, nyx runs the only `.nyx` file in the folder, or `./www`.
 
 * **Debug**: errors with the template line are shown in the browser, but only when listening on localhost (the
   default) unless you say `--debug`. On a public address you get a plain 500 page.
-* **HTTPS**: `--cert` and `--key`. Behind Caddy or nginx instead, use `--trust-proxy` so `request.ip` and
+* **HTTPS**: `--certificate` and `--private-key`. Behind Caddy or nginx instead, use `--trust-proxy` so `request.ip` and
   `request.https` come from `X-Forwarded-For/-Proto`.
 * **Sessions** are signed with a secret from `NYX_SECRET`, or from `.nyx_secret` in the working directory
   (created on first start, keep it private). Change it to log everybody out.
@@ -683,6 +689,23 @@ $ NYX_AOT_SELFTEST=1 python tests/test_app_format.py    # the same, with every p
 $ NYX_RUN="nython" python tests/test_nyx.py    # any of them through nython
 $ python tests/bench.py http://127.0.0.1:8000/ 5 32
 ```
+
+## Coming from nyx 3.2
+
+`.nyx` apps got stricter and plainer (folder sites with `.pyp` pages are not affected):
+
+* **Content only reads.** `<set>` is gone, and `<show>`, `<if>`, `<repeat>`, `<include>` refuse lambdas, comprehensions,
+  assignments inside expressions and names starting with `_`. Move the computation into `<logic>` or `<shared_code>`.
+* **Only the spelled-out names.** `db` -> `database`, `cache` -> `shared_cache`, `jobs` -> `background_jobs`,
+  `publish` -> `publish_message`, `rate_limit` -> `limit_requests`, `e` -> `escape_html`, `abort` -> `stop_with_error`,
+  `send` / `send_json` / `send_file` / `stream` -> `respond_with_text` / `_json` / `_file` / `_stream`, `sse` ->
+  `server_sent_events`, `websocket` -> `open_websocket`, `header` / `status` / `cookie` -> `set_header` / `set_status` /
+  `set_cookie`, `user` -> `current_user`, `auth` -> `accounts`, `login_required` -> `require_login`, `redirect` ->
+  `redirect_to`, `method` -> `request_method`, `query` -> `query_parameters`, `form` -> `form_fields`, `files` ->
+  `uploaded_files`, `params` -> `route_parameters`, `title` / `content` -> `page_title` / `page_content`. An error says
+  the new name.
+* **Command line**: `--database` (was `--db`), `--message-bus` (`--bus`), `--certificate` (`--cert`), `--private-key`
+  (`--key`), environment `NYX_DATABASE` (`NYX_DB`). The old spellings still work. In Python, `Site(..., database=...)`.
 
 ## Coming from nyx 3.0
 

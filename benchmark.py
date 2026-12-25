@@ -107,7 +107,7 @@ class Program:
         self.port = free_port()
         command = self.command + ["--host", "127.0.0.1", "--port", str(self.port), "--no-tls",
                                   "--threads", str(arguments.threads), "--workers", str(arguments.workers),
-                                  "--db", os.path.join(self.folder, "benchmark.db")]
+                                  "--database", os.path.join(self.folder, "benchmark.db")]
         self.log = open(os.path.join(self.folder, "log.txt"), "w", encoding="utf-8")
         env = dict(os.environ, NYX_SECRET="benchmark")
         self.process = subprocess.Popen(command, cwd=self.folder, stdout=self.log, stderr=subprocess.STDOUT, env=env)

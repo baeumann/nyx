@@ -512,7 +512,7 @@ PG = os.environ.get("NYX_TEST_PG")
 
 @unittest.skipIf(not PG, "set NYX_TEST_PG=postgres://... to test PostgreSQL")
 class Postgres(Base):
-    env = {"NYX_DB": PG or ""}
+    env = {"NYX_DATABASE": PG or ""}
 
     @classmethod
     def setUpClass(cls):
@@ -533,7 +533,7 @@ class Postgres(Base):
 @unittest.skipIf(not PG or not hasattr(os, "fork"), "set NYX_TEST_PG=postgres://... (and fork) to test workers on PostgreSQL")
 class PostgresWorkers(Workers):
     """Three worker processes sharing one PostgreSQL: the bus, sessions and accounts go through it."""
-    env = {"NYX_DB": PG or ""}
+    env = {"NYX_DATABASE": PG or ""}
 
     @classmethod
     def setUpClass(cls):
