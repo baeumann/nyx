@@ -18,6 +18,19 @@ Nyx is a Rust web framework and CLI for building, testing, and compiling web app
 
 ## Quick start
 
+### Try the examples without Cargo commands
+
+Install [Python 3](https://www.python.org/downloads/) and the [Rust toolchain](https://www.rust-lang.org/tools/install)
+once. On Windows, double-click `run.bat`; on macOS or Linux, run `python3 run.py` from this folder. Choose an example
+from the menu. The first launch builds the examples if needed, starts the app, and opens its URL in your browser. Keep
+the launcher window open while using the app; press Ctrl+C there to stop it.
+
+You do not need to know Rust or set a session secret for the debug examples. They create temporary session keys and
+select another port automatically if the default is already occupied. Release deployments still need production
+configuration.
+
+### Create your own app
+
 Install the stable Rust toolchain, clone the repository, then install Nyx:
 
 ```console
@@ -93,11 +106,16 @@ $env:NYX_COOKIE_SECURE = "true"
 .\hello-nyx.exe
 ```
 
-Set `NYX_SESSION_SECRET` to a securely generated value of at least 32 bytes for apps using sessions; keep it in your
-host's secret manager, not in source control. Configure `DATABASE_URL` for PostgreSQL, or ensure the app's SQLite
-database is on persistent storage. For direct TLS, set both `NYX_TLS_CERT` and `NYX_TLS_KEY`; otherwise terminate TLS
-at a reverse proxy and keep the app listener private. Use `NYX_HOST=0.0.0.0` only when clients should connect to the
-app process directly.
+For production apps using sessions, set `NYX_SESSION_SECRET` to a securely generated value of at least 32 bytes and
+keep it in your host's secret manager, not in source control. Debug builds of the bundled session examples generate a
+temporary random key automatically; sessions signed with it do not survive an app restart. Configure `DATABASE_URL`
+for PostgreSQL, or ensure the app's SQLite database is on persistent storage. For direct TLS, set both `NYX_TLS_CERT`
+and `NYX_TLS_KEY`; otherwise terminate TLS at a reverse proxy and keep the app listener private. Use
+`NYX_HOST=0.0.0.0` only when clients should connect to the app process directly.
+
+On startup, Nyx prints a copyable `Open in browser` URL with the listening IP and port. When bound to `0.0.0.0` or
+`::`, it also prints the wildcard bind address and gives the local loopback URL to open on that machine.
+Debug apps automatically select an available port if 8000 is already in use and `NYX_PORT` was not explicitly set.
 
 There is no cloud deployment command: upload the app executable and its required data/configuration to your hosting
 provider. The CI matrix builds the `rust_native` example for Linux, macOS, and Windows and exposes the Windows executable
@@ -127,7 +145,7 @@ cookies automatically when serving TLS.
 | `NYX_HOST` | Listener host | `127.0.0.1` |
 | `NYX_PORT` | Listener port | `8000` |
 | `NYX_TLS_CERT`, `NYX_TLS_KEY` | TLS certificate and private key (set both) | unset |
-| `NYX_SESSION_SECRET` | Session signing key; at least 32 bytes | required by session-based examples |
+| `NYX_SESSION_SECRET` | Session signing key; at least 32 bytes | required in release builds; debug examples generate a temporary key |
 | `NYX_COOKIE_SECURE` | Set `Secure` on cookies behind a TLS-terminating proxy | `false` |
 | `DATABASE_URL` | Optional PostgreSQL connection URL | SQLite |
 | `VIDEO_DATA` | Video file storage directory | `./video-data` |
@@ -171,12 +189,37 @@ and `SameSite=Lax`.
 ## Build, test, and benchmark
 
 ```console
+python build.py
 cargo build --release --locked
 cargo test --locked
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo run --release --locked --bin nyx-benchmark -- --seconds 5 --warmup 1 --concurrency 8
 ```
+
+`build.py` builds all root-package targets and every example project, then prints each executable path; on Windows,
+these are `.exe` files under `target/debug`. Building does not launch a server or open a browser. Run an example
+executable from a terminal or double-click it, then visit the printed URL in a browser. Debug builds of the site,
+forum, and video examples generate temporary session keys automatically. For release builds or sessions that must
+survive restarts, configure `NYX_SESSION_SECRET`.
+
+For example, in Windows PowerShell:
+
+```powershell
+.\target\debug\nyx-native-example.exe
+```
+
+For session-based debug examples, no key setup is needed. To use a persistent local key or choose a specific port, you
+can configure one explicitly:
+
+```powershell
+$env:NYX_SESSION_SECRET = [guid]::NewGuid().ToString() + [guid]::NewGuid().ToString()
+$env:NYX_PORT = "8001"
+.\target\debug\nyx-rust-forum.exe
+```
+
+The debug example otherwise generates a temporary random key and prints the URL to open. Its sessions are invalidated
+when the app restarts.
 
 `cargo test` includes the end-to-end smoke suite, which builds and exercises the CLI and all example apps. The
 benchmark drives the standalone native example over loopback HTTP and reports throughput and latency percentiles;

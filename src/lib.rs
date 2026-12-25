@@ -1,4 +1,8 @@
-use std::{io, net::SocketAddr, path::Path};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+};
 
 pub use axum;
 pub use axum::{body::Body, routing, Router};
@@ -90,6 +94,11 @@ impl App {
 
     pub async fn serve(self, address: impl tokio::net::ToSocketAddrs) -> io::Result<()> {
         let listener = tokio::net::TcpListener::bind(address).await?;
+        self.serve_listener(listener).await
+    }
+
+    async fn serve_listener(self, listener: tokio::net::TcpListener) -> io::Result<()> {
+        report_listening_address("http", listener.local_addr()?);
         axum::serve(listener, self.router())
             .await
             .map_err(io::Error::other)
@@ -102,6 +111,7 @@ impl App {
         private_key: impl AsRef<Path>,
     ) -> io::Result<()> {
         let config = RustlsConfig::from_pem_file(certificate, private_key).await?;
+        report_listening_address("https", address);
         axum_server::bind_rustls(address, config)
             .serve(self.router().into_make_service())
             .await
@@ -117,6 +127,7 @@ impl App {
 
     pub async fn run_async(self) -> io::Result<()> {
         let host = std::env::var("NYX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let port_is_explicit = std::env::var_os("NYX_PORT").is_some();
         let port = std::env::var("NYX_PORT")
             .unwrap_or_else(|_| "8000".to_string())
             .parse::<u16>()
@@ -137,13 +148,48 @@ impl App {
                     })?;
                 self.serve_tls(address, certificate, private_key).await
             }
-            (None, None) => self.serve((host.as_str(), port)).await,
+            (None, None) => {
+                let listener =
+                    bind_listener(&host, port, cfg!(debug_assertions) && !port_is_explicit).await?;
+                self.serve_listener(listener).await
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "NYX_TLS_CERT and NYX_TLS_KEY must be configured together",
             )),
         }
     }
+}
+
+async fn bind_listener(
+    host: &str,
+    port: u16,
+    allow_development_fallback: bool,
+) -> io::Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind((host, port)).await {
+        Ok(listener) => Ok(listener),
+        Err(error) if allow_development_fallback && error.kind() == io::ErrorKind::AddrInUse => {
+            eprintln!("Port {port} is already in use; selecting an available development port.");
+            tokio::net::TcpListener::bind((host, 0)).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn browser_url(scheme: &str, address: SocketAddr) -> String {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("{scheme}://{}", SocketAddr::new(ip, address.port()))
+}
+
+fn report_listening_address(scheme: &str, address: SocketAddr) {
+    if address.ip().is_unspecified() {
+        println!("Nyx listening on {address}");
+    }
+    println!("Open in browser: {}", browser_url(scheme, address));
 }
 
 async fn reject_cross_site_requests(request: Request<Body>, next: Next) -> Response {
@@ -214,6 +260,36 @@ mod tests {
     #[test]
     fn constructs_a_router_with_routes() {
         let _app = App::new().route("/", routing::get(|| async { "ok" }));
+    }
+
+    #[test]
+    fn browser_url_includes_the_bound_ip_and_port() {
+        assert_eq!(
+            browser_url("http", "127.0.0.1:8123".parse().unwrap()),
+            "http://127.0.0.1:8123"
+        );
+        assert_eq!(
+            browser_url("http", "0.0.0.0:8123".parse().unwrap()),
+            "http://127.0.0.1:8123"
+        );
+        assert_eq!(
+            browser_url("https", "[::1]:8123".parse().unwrap()),
+            "https://[::1]:8123"
+        );
+    }
+
+    #[tokio::test]
+    async fn development_listener_falls_back_only_when_port_was_not_explicit() {
+        let occupied = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = occupied.local_addr().unwrap().port();
+
+        let fallback = bind_listener("127.0.0.1", port, true).await.unwrap();
+        assert_ne!(fallback.local_addr().unwrap().port(), port);
+
+        let error = bind_listener("127.0.0.1", port, false).await.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     }
 
     #[tokio::test]

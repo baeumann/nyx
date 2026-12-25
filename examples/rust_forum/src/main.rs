@@ -15,7 +15,7 @@ use nyx::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, io,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1301,26 +1301,38 @@ async fn schema(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn session_secret() -> io::Result<Vec<u8>> {
+    match std::env::var("NYX_SESSION_SECRET") {
+        Ok(secret) if secret.len() >= 32 => Ok(secret.into_bytes()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NYX_SESSION_SECRET must be at least 32 bytes",
+        )),
+        Err(_) => {
+            #[cfg(debug_assertions)]
+            {
+                eprintln!(
+                    "NYX_SESSION_SECRET is unset; using a temporary random key for this debug run."
+                );
+                Ok(nyx::session::generate_development_secret()?.to_vec())
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NYX_SESSION_SECRET is required and must be at least 32 bytes",
+                ))
+            }
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let runtime = nyx::tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let session_secret = match std::env::var("NYX_SESSION_SECRET") {
-            Ok(secret) if secret.len() >= 32 => secret,
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "NYX_SESSION_SECRET must be at least 32 bytes",
-                ))
-            }
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "NYX_SESSION_SECRET is required and must be at least 32 bytes",
-                ))
-            }
-        };
+        let session_secret = session_secret()?;
         let cookie_secure = std::env::var("NYX_COOKIE_SECURE")
             .map(|value| value.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
@@ -1337,7 +1349,7 @@ fn main() -> std::io::Result<()> {
             .map_err(std::io::Error::other)?;
         let sessions = SessionStore::new(
             database.clone(),
-            session_secret.as_bytes(),
+            session_secret,
             Duration::from_secs(604800),
         )
         .await

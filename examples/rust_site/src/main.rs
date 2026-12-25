@@ -10,7 +10,7 @@ use nyx::{
     App, Router,
 };
 use serde_json::json;
-use std::{collections::HashMap, error::Error, time::Duration};
+use std::{collections::HashMap, error::Error, io, time::Duration};
 
 const CSS: &str = include_str!("../site.css");
 
@@ -172,6 +172,32 @@ fn session_error(error: impl std::fmt::Display) -> nyx::axum::http::StatusCode {
     nyx::axum::http::StatusCode::INTERNAL_SERVER_ERROR
 }
 
+fn session_secret() -> io::Result<Vec<u8>> {
+    match std::env::var("NYX_SESSION_SECRET") {
+        Ok(secret) if secret.len() >= 32 => Ok(secret.into_bytes()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NYX_SESSION_SECRET must be at least 32 bytes",
+        )),
+        Err(_) => {
+            #[cfg(debug_assertions)]
+            {
+                eprintln!(
+                    "NYX_SESSION_SECRET is unset; using a temporary random key for this debug run."
+                );
+                Ok(nyx::session::generate_development_secret()?.to_vec())
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "set NYX_SESSION_SECRET to a secret of at least 32 bytes",
+                ))
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let runtime = nyx::tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -197,8 +223,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .await?;
         let metrics_database = database.clone();
-        let secret = std::env::var("NYX_SESSION_SECRET")
-            .map_err(|_| "set NYX_SESSION_SECRET to a secret of at least 32 bytes")?;
+        let secret = session_secret()?;
         let sessions = SessionStore::new(
             database.clone(),
             secret,

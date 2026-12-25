@@ -198,7 +198,7 @@ fn cli_and_native_app() {
     );
     assert!(project.join("Cargo.toml").is_file());
     assert!(project.join("nyx-runtime/src/database.rs").is_file());
-    let output = binary_path(&root, "starter");
+    let output = binary_path(&root, "starter-app");
     let build = Command::new(NYX)
         .arg("build")
         .arg(&project)

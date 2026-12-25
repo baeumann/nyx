@@ -146,6 +146,18 @@ pub struct SessionStore {
     ttl: Duration,
 }
 
+#[cfg(debug_assertions)]
+/// Generate a random session key for a temporary development run.
+pub fn generate_development_secret() -> std::io::Result<[u8; 32]> {
+    use rand_core::RngCore;
+
+    let mut secret = [0; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut secret)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(secret)
+}
+
 impl SessionStore {
     pub async fn new(
         database: Database,

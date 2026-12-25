@@ -81,6 +81,32 @@ struct WatchQuery {
     next: Option<String>,
 }
 
+fn session_secret() -> io::Result<Vec<u8>> {
+    match env::var("NYX_SESSION_SECRET") {
+        Ok(secret) if secret.len() >= 32 => Ok(secret.into_bytes()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NYX_SESSION_SECRET must be at least 32 bytes",
+        )),
+        Err(_) => {
+            #[cfg(debug_assertions)]
+            {
+                eprintln!(
+                    "NYX_SESSION_SECRET is unset; using a temporary random key for this debug run."
+                );
+                Ok(nyx::session::generate_development_secret()?.to_vec())
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NYX_SESSION_SECRET must be set to at least 32 bytes",
+                ))
+            }
+        }
+    }
+}
+
 async fn initialize() -> Result<AppState, Box<dyn std::error::Error>> {
     let database = Database::connect(
         env::var("DATABASE_URL").ok().as_deref(),
@@ -91,8 +117,7 @@ async fn initialize() -> Result<AppState, Box<dyn std::error::Error>> {
     let accounts = Accounts::new(database.clone()).await?;
     let sessions = SessionStore::new(
         database.clone(),
-        env::var("NYX_SESSION_SECRET")
-            .map_err(|_| "NYX_SESSION_SECRET must be set to at least 32 bytes")?,
+        session_secret()?,
         Duration::from_secs(60 * 60 * 24 * 14),
     )
     .await?;
