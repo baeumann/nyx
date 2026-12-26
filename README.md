@@ -123,6 +123,22 @@ and Unix tar archives as short-lived Actions artifacts. The Unix archives preser
 `v*` tag matching the Cargo package version publishes **Nyx CLI** release archives, not your app; adapt the workflow's
 app-build step to build your own project.
 
+### Releasing (which tag to push)
+
+The tag is never chosen freely: it must be `v` + the `version` in `Cargo.toml`. The workflow compares them and stops
+with a message naming the tag it expected.
+
+```sh
+grep -m1 '^version' Cargo.toml     # e.g. version = "3.3.0"  ->  tag v3.3.0
+# to release a new version: edit version in Cargo.toml, run `cargo build` (updates Cargo.lock), commit, then
+git tag v3.3.0
+git push origin v3.3.0
+```
+
+A tag such as `v2.0.2` on a commit whose `Cargo.toml` says `3.3.0` is rejected. Either push `v3.3.0`, or change the
+version first. The release assets are the Linux and Windows archives (required) and the macOS archive (published when
+the macOS runner was available), plus `SHA256SUMS`.
+
 ## Features
 
 | Area | Included |
