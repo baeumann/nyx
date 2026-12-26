@@ -27,7 +27,7 @@ jobs:
         include:
           - { os: ubuntu-latest,  experimental: false }
           - { os: windows-latest, experimental: false }
-          - { os: macos-latest,   experimental: true }
+          - { os: macos-15-intel, experimental: true }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -119,7 +119,7 @@ jobs:
         include:
           - { os: ubuntu-latest,  platform: linux,   experimental: false }
           - { os: windows-latest, platform: windows, experimental: false }
-          - { os: macos-latest,   platform: macos,   experimental: true }
+          - { os: macos-15-intel, platform: macos,   experimental: true }
     env:
       CARGO_TARGET_DIR: target
     steps:

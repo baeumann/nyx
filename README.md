@@ -129,13 +129,13 @@ The tag is never chosen freely: it must be `v` + the `version` in `Cargo.toml`. 
 with a message naming the tag it expected.
 
 ```sh
-grep -m1 '^version' Cargo.toml     # version = "3.3.1"  ->  tag v3.3.1
+grep -m1 '^version' Cargo.toml     # version = "3.3.2"  ->  tag v3.3.2
 # to release a new version: edit version in Cargo.toml, run `cargo build` (updates Cargo.lock), commit, then
-git tag v3.3.1
-git push origin v3.3.1
+git tag v3.3.2
+git push origin v3.3.2
 ```
 
-A tag such as `v3.3.0` on a commit whose `Cargo.toml` says `3.3.1` is rejected. Push `v3.3.1` for this version. The
+A tag such as `v3.3.1` on a commit whose `Cargo.toml` says `3.3.2` is rejected. Push `v3.3.2` for this version. The
 release assets are the Linux and Windows archives (required) and the macOS archive (published when the macOS runner
 was available), plus `SHA256SUMS`.
 

@@ -1,6 +1,6 @@
 [package]
 name = "nyx-rust"
-version = "3.3.1"
+version = "3.3.2"
 edition = "2021"
 description = "Rust web framework and CLI for building standalone web applications"
 license = "MIT"
