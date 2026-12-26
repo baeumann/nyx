@@ -182,7 +182,7 @@ fn run_smoke_suite() {
 fn cli_and_native_app() {
     let version = Command::new(NYX).arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).contains("3.3.0"));
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let root = temp_dir("rust-init");
     let project = root.join("starter");

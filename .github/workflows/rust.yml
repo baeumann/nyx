@@ -209,7 +209,5 @@ jobs:
       - name: Publish assets
         env:
           GH_TOKEN: ${{ github.token }}
-          # This job has no checkout, so tell gh which repository to use
-          # instead of letting it look for a local .git directory.
-          GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" release/nyx-* release/SHA256SUMS --verify-tag --generate-notes --title "Nyx $GITHUB_REF_NAME"
+        # This job has no checkout; specify the repo so gh does not try to discover it through git.
+        run: gh release create "$GITHUB_REF_NAME" release/nyx-* release/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Nyx $GITHUB_REF_NAME"
