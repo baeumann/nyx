@@ -10,172 +10,73 @@ on:
 permissions:
   contents: read
 
-# Linux and Windows gate the release.  macOS runs everything too, but a failure there (for example GitHub not
-# handing out a hosted macOS runner: "The job was not acquired by Runner of type hosted") does not fail the run
-# and does not block the release.
+env:
+  CARGO_TARGET_DIR: target
+
+# Why macOS has its own jobs
+# --------------------------
+# GitHub sometimes never hands out a hosted macOS runner ("The job was not acquired by Runner of type hosted").
+# That counts as a failed job even when the job has `continue-on-error`, and every job that lists it in `needs`
+# is skipped.  So nothing may depend on a macOS job except the step that adds the macOS file:
+#
+#   test, release-build           Linux and Windows: these gate the release
+#   publish-release               publishes the Linux and Windows archives as soon as they exist
+#   test-macos, release-build-macos, publish-macos
+#                                 run on their own; if a runner is found, the macOS archive is added to the
+#                                 release afterwards (and SHA256SUMS is rewritten), if not, nothing else is affected
 jobs:
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental }}
     timeout-minutes: 30
-    env:
-      CARGO_TARGET_DIR: target
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest,  experimental: false }
-          - { os: windows-latest, experimental: false }
-          - { os: macos-15-intel, experimental: true }
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check example formatting
-        run: |
-          cargo fmt --manifest-path examples/rust_native/Cargo.toml -- --check
-          cargo fmt --manifest-path examples/rust_metrics/Cargo.toml -- --check
-          cargo fmt --manifest-path examples/rust_site/Cargo.toml -- --check
-          cargo fmt --manifest-path examples/rust_forum/Cargo.toml -- --check
-          cargo fmt --manifest-path examples/rust_video/Cargo.toml -- --check
-      - name: Lint
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Lint examples
-        run: |
-          cargo clippy --locked --manifest-path examples/rust_native/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path examples/rust_metrics/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path examples/rust_site/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path examples/rust_forum/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path examples/rust_video/Cargo.toml --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test --locked
-      - name: Example tests
-        run: |
-          cargo test --locked --manifest-path examples/rust_native/Cargo.toml
-          cargo test --locked --manifest-path examples/rust_metrics/Cargo.toml
-          cargo test --locked --manifest-path examples/rust_site/Cargo.toml
-          cargo test --locked --manifest-path examples/rust_forum/Cargo.toml
-          cargo test --locked --manifest-path examples/rust_video/Cargo.toml
-      - name: Optimized build
-        run: cargo build --release --locked
-      - name: Build native app for this runner
-        shell: pwsh
-        run: |
-          $triple = ((rustc -vV | Select-String '^host: ').ToString() -replace '^host: ', '')
-          $cli = Join-Path $env:CARGO_TARGET_DIR "release/nyx"
-          $output = Join-Path $env:CARGO_TARGET_DIR "release-app/nyx-native-example"
-          if ($IsWindows) {
-            $cli += ".exe"
-            $output += ".exe"
-          }
-          & $cli build examples/rust_native --target $triple --output $output
-          if ($LASTEXITCODE -ne 0) { throw "Example app build failed for $triple" }
-          if (-not (Test-Path -LiteralPath $output)) { throw "Example app binary missing: $output" }
-          if (-not $IsWindows) {
-            $archive = "$output-$triple.tar.gz"
-            tar -czf $archive -C (Split-Path $output) (Split-Path $output -Leaf)
-            if ($LASTEXITCODE -ne 0) { throw "Example app archive failed for $triple" }
-            Remove-Item -LiteralPath $output
-          }
-      - uses: actions/upload-artifact@v6
-        with:
-          name: nyx-native-example-${{ matrix.os }}
-          path: target/release-app/nyx-native-example*
-          if-no-files-found: error
-          retention-days: 7
-      - name: Verify release package
-        run: cargo package --locked
-      - name: Benchmark smoke test
-        run: cargo run --release --locked --bin nyx-benchmark -- --seconds 1 --warmup 0.2 --concurrency 2 --json rust-benchmark.json
-      - uses: actions/upload-artifact@v6
-        with:
-          name: nyx-rust-${{ matrix.os }}
-          path: |
-            target/release/nyx
-            target/release/nyx.exe
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: rust-benchmark-${{ matrix.os }}
-          path: rust-benchmark.json
-          if-no-files-found: ignore
+      - uses: ./.github/actions/test
+
+  test-macos:
+    name: macos-latest
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/test
 
   release-build:
     name: Release build (${{ matrix.platform }})
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,  platform: linux,   experimental: false }
-          - { os: windows-latest, platform: windows, experimental: false }
-          - { os: macos-15-intel, platform: macos,   experimental: true }
-    env:
-      CARGO_TARGET_DIR: target
+          - { os: ubuntu-latest,  platform: linux }
+          - { os: windows-latest, platform: windows }
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/release-build
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Check release tag
-        shell: pwsh
-        run: |
-          $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-          $version = ($metadata.packages | Where-Object { $_.name -eq "nyx-rust" } | Select-Object -First 1).version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Release tag $env:GITHUB_REF_NAME does not match the Cargo version v$version. Either push the tag v$version or change the version in Cargo.toml (and Cargo.lock) to $($env:GITHUB_REF_NAME.TrimStart('v'))."
-          }
-      - name: Build and verify CLI
-        shell: pwsh
-        run: |
-          cargo build --release --locked --bin nyx
-          if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
-          $binary = Join-Path $env:CARGO_TARGET_DIR "release/nyx"
-          if ($IsWindows) { $binary += ".exe" }
-          if (-not (Test-Path -LiteralPath $binary)) { throw "Release executable missing: $binary" }
-          & $binary --version
-          if ($LASTEXITCODE -ne 0) { throw "Release executable failed to run" }
-      - name: Package release archive
-        shell: pwsh
-        run: |
-          $triple = ((rustc -vV | Select-String '^host: ').ToString() -replace '^host: ', '')
-          $stage = Join-Path $env:RUNNER_TEMP "nyx-$triple"
-          $release = Join-Path $PWD "release"
-          New-Item -ItemType Directory -Force -Path $stage, $release | Out-Null
-          $binary = Join-Path $env:CARGO_TARGET_DIR "release/nyx"
-          if ($IsWindows) {
-            $binary += ".exe"
-            $binaryName = "nyx.exe"
-          } else {
-            $binaryName = "nyx"
-          }
-          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage $binaryName)
-          Copy-Item -LiteralPath README.md, LICENSE -Destination $stage
-          if ($IsWindows) {
-            $archive = Join-Path $release "nyx-$triple.zip"
-            Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive -Force
-          } else {
-            $archive = Join-Path $release "nyx-$triple.tar.gz"
-            tar -czf $archive -C $stage nyx README.md LICENSE
-            if ($LASTEXITCODE -ne 0) { throw "Release archive creation failed" }
-          }
-      - uses: actions/upload-artifact@v6
+          platform: ${{ matrix.platform }}
+
+  # Needs only the Linux and Windows tests, never test-macos.
+  release-build-macos:
+    name: Release build (macos)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/release-build
         with:
-          name: nyx-release-${{ matrix.platform }}
-          path: release/*
-          if-no-files-found: error
-          retention-days: 7
+          platform: macos
 
   publish-release:
     name: Publish GitHub release
@@ -187,7 +88,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v7
         with:
-          pattern: nyx-release-*
+          pattern: nyx-release-linux
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: nyx-release-windows
           path: release
           merge-multiple: true
       - name: Check that the required archives exist
@@ -200,14 +106,37 @@ jobs:
               missing=1
             fi
           done
-          if ! ls release/nyx-*-apple-darwin.* >/dev/null 2>&1; then
-            echo "::warning::No macOS archive in this release (the macOS runner was unavailable or its build failed)"
-          fi
           exit $missing
       - name: Generate checksums
-        run: sha256sum release/nyx-* > release/SHA256SUMS
+        run: cd release && sha256sum nyx-* > SHA256SUMS
       - name: Publish assets
         env:
           GH_TOKEN: ${{ github.token }}
-        # This job has no checkout; specify the repo so gh does not try to discover it through git.
-        run: gh release create "$GITHUB_REF_NAME" release/nyx-* release/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Nyx $GITHUB_REF_NAME"
+          # This job has no checkout; name the repository so gh does not try to discover it through git.
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" release/nyx-* release/SHA256SUMS --verify-tag --generate-notes --title "Nyx $GITHUB_REF_NAME"
+
+  # Runs only when a macOS archive was built.  It waits for the release to exist, but the release never waits for it.
+  publish-macos:
+    name: Add macOS archive to the release
+    if: ${{ !cancelled() && needs.release-build-macos.result == 'success' && needs.publish-release.result == 'success' }}
+    needs: [release-build-macos, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: nyx-release-macos
+          path: macos
+      - name: Upload the macOS archive and rewrite SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir release
+          gh release download "$GITHUB_REF_NAME" --pattern 'nyx-*' --dir release
+          cp macos/nyx-* release/
+          ls -l release
+          (cd release && sha256sum nyx-* > SHA256SUMS)
+          gh release upload "$GITHUB_REF_NAME" macos/nyx-* release/SHA256SUMS --clobber

@@ -1,0 +1,90 @@
+name: Nyx checks
+description: Format, lint, test, build, package and benchmark Nyx on the current runner (the repository must be checked out).
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+    - uses: Swatinem/rust-cache@v2
+    - name: Check formatting
+      shell: bash
+      run: cargo fmt --all -- --check
+    - name: Check example formatting
+      shell: bash
+      run: |
+        cargo fmt --manifest-path examples/rust_native/Cargo.toml -- --check
+        cargo fmt --manifest-path examples/rust_metrics/Cargo.toml -- --check
+        cargo fmt --manifest-path examples/rust_site/Cargo.toml -- --check
+        cargo fmt --manifest-path examples/rust_forum/Cargo.toml -- --check
+        cargo fmt --manifest-path examples/rust_video/Cargo.toml -- --check
+    - name: Lint
+      shell: bash
+      run: cargo clippy --locked --all-targets --all-features -- -D warnings
+    - name: Lint examples
+      shell: bash
+      run: |
+        cargo clippy --locked --manifest-path examples/rust_native/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --locked --manifest-path examples/rust_metrics/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --locked --manifest-path examples/rust_site/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --locked --manifest-path examples/rust_forum/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --locked --manifest-path examples/rust_video/Cargo.toml --all-targets -- -D warnings
+    - name: Unit tests
+      shell: bash
+      run: cargo test --locked
+    - name: Example tests
+      shell: bash
+      run: |
+        cargo test --locked --manifest-path examples/rust_native/Cargo.toml
+        cargo test --locked --manifest-path examples/rust_metrics/Cargo.toml
+        cargo test --locked --manifest-path examples/rust_site/Cargo.toml
+        cargo test --locked --manifest-path examples/rust_forum/Cargo.toml
+        cargo test --locked --manifest-path examples/rust_video/Cargo.toml
+    - name: Optimized build
+      shell: bash
+      run: cargo build --release --locked
+    - name: Build native app for this runner
+      shell: pwsh
+      run: |
+        $triple = ((rustc -vV | Select-String '^host: ').ToString() -replace '^host: ', '')
+        $cli = Join-Path $env:CARGO_TARGET_DIR "release/nyx"
+        $output = Join-Path $env:CARGO_TARGET_DIR "release-app/nyx-native-example"
+        if ($IsWindows) {
+          $cli += ".exe"
+          $output += ".exe"
+        }
+        & $cli build examples/rust_native --target $triple --output $output
+        if ($LASTEXITCODE -ne 0) { throw "Example app build failed for $triple" }
+        if (-not (Test-Path -LiteralPath $output)) { throw "Example app binary missing: $output" }
+        if (-not $IsWindows) {
+          $archive = "$output-$triple.tar.gz"
+          tar -czf $archive -C (Split-Path $output) (Split-Path $output -Leaf)
+          if ($LASTEXITCODE -ne 0) { throw "Example app archive failed for $triple" }
+          Remove-Item -LiteralPath $output
+        }
+    - uses: actions/upload-artifact@v6
+      with:
+        name: nyx-native-example-${{ runner.os }}
+        path: target/release-app/nyx-native-example*
+        if-no-files-found: error
+        retention-days: 7
+    - name: Verify release package
+      shell: bash
+      run: cargo package --locked
+    - name: Benchmark smoke test
+      shell: bash
+      run: cargo run --release --locked --bin nyx-benchmark -- --seconds 1 --warmup 0.2 --concurrency 2 --json rust-benchmark.json
+    - uses: actions/upload-artifact@v6
+      with:
+        name: nyx-rust-${{ runner.os }}
+        path: |
+          target/release/nyx
+          target/release/nyx.exe
+        if-no-files-found: ignore
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: rust-benchmark-${{ runner.os }}
+        path: rust-benchmark.json
+        if-no-files-found: ignore

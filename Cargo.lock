@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-rust"
-version = "3.3.2"
+version = "3.3.4"
 dependencies = [
  "argon2",
  "async-stream",
