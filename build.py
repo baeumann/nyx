@@ -100,11 +100,14 @@ def main() -> int:
     projects.extend((manifest.parent.name, manifest) for manifest in manifests)
     for name, manifest in projects:
         print("Building {}...".format(name), flush=True)
+        # Only the framework is built --locked. An example's Cargo.lock also records the framework's version,
+        # so it is "out of date" after every version bump and Cargo has to be allowed to update it.
+        locked = ["--locked"] if manifest == repository / "Cargo.toml" else []
         result = subprocess.run(
             [
                 cargo,
                 "build",
-                "--locked",
+                *locked,
                 "--all-targets",
                 "--manifest-path",
                 str(manifest),

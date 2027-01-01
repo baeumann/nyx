@@ -22,25 +22,28 @@ runs:
     - name: Lint
       shell: bash
       run: cargo clippy --locked --all-targets --all-features -- -D warnings
+    # No --locked for the examples: each Cargo.lock also records the framework's own version, so every version bump
+    # in the root Cargo.toml would make all of them "out of date". Without the flag Cargo just updates that one entry
+    # and keeps the other pinned versions. The framework itself is still built --locked.
     - name: Lint examples
       shell: bash
       run: |
-        cargo clippy --locked --manifest-path examples/rust_native/Cargo.toml --all-targets -- -D warnings
-        cargo clippy --locked --manifest-path examples/rust_metrics/Cargo.toml --all-targets -- -D warnings
-        cargo clippy --locked --manifest-path examples/rust_site/Cargo.toml --all-targets -- -D warnings
-        cargo clippy --locked --manifest-path examples/rust_forum/Cargo.toml --all-targets -- -D warnings
-        cargo clippy --locked --manifest-path examples/rust_video/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --manifest-path examples/rust_native/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --manifest-path examples/rust_metrics/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --manifest-path examples/rust_site/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --manifest-path examples/rust_forum/Cargo.toml --all-targets -- -D warnings
+        cargo clippy --manifest-path examples/rust_video/Cargo.toml --all-targets -- -D warnings
     - name: Unit tests
       shell: bash
       run: cargo test --locked
     - name: Example tests
       shell: bash
       run: |
-        cargo test --locked --manifest-path examples/rust_native/Cargo.toml
-        cargo test --locked --manifest-path examples/rust_metrics/Cargo.toml
-        cargo test --locked --manifest-path examples/rust_site/Cargo.toml
-        cargo test --locked --manifest-path examples/rust_forum/Cargo.toml
-        cargo test --locked --manifest-path examples/rust_video/Cargo.toml
+        cargo test --manifest-path examples/rust_native/Cargo.toml
+        cargo test --manifest-path examples/rust_metrics/Cargo.toml
+        cargo test --manifest-path examples/rust_site/Cargo.toml
+        cargo test --manifest-path examples/rust_forum/Cargo.toml
+        cargo test --manifest-path examples/rust_video/Cargo.toml
     - name: Optimized build
       shell: bash
       run: cargo build --release --locked
